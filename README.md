@@ -1,13 +1,13 @@
 <h1 align="center">media2api</h1>
 
-<p align="center">media2api 主要是对 ChatGPT 官网相关能力进行逆向整理与封装，提供面向 ChatGPT 图片生成、图片编辑、多图组图编辑场景的 OpenAI 兼容图片 API / 代理，并集成在线画图、号池管理、多种账号导入方式与 Docker 自托管部署能力。</p>
+<p align="center">media2api 是一个面向自托管场景的多渠道媒体与对话 API 网关，聚合 ChatGPT / Codex 与 Grok Web 能力，对外提供 OpenAI 兼容的图片生成、图片编辑、文生视频、文本对话、联网搜索及可编辑 PPT / PSD 生成接口，并内置在线画图与创作工作台、多渠道号池调度管理、请求日志与 Docker 自托管部署能力。</p>
 
-当前版本：[0.1.7](./VERSION) · [GitHub 仓库](https://github.com/777aca/media2api) · [更新日志](./CHANGELOG.md)
+当前版本：[0.1.20](./VERSION) · [GitHub 仓库](https://github.com/777aca/media2api) · [更新日志](./CHANGELOG.md)
 
 > [!WARNING]
 > 免责声明：
 >
-> 本项目涉及对 ChatGPT 官网文本生成、图片生成与图片编辑等相关接口的逆向研究，仅供个人学习、技术研究与非商业性技术交流使用。
+> 本项目涉及对 ChatGPT、Grok 等官网文本生成、图片生成与编辑、视频生成等相关接口的逆向研究，仅供个人学习、技术研究与非商业性技术交流使用。
 >
 > - 严禁将本项目用于任何商业用途、盈利性使用、批量操作、自动化滥用或规模化调用。
 > - 严禁将本项目用于破坏市场秩序、恶意竞争、套利倒卖、二次售卖相关服务，以及任何违反 OpenAI 服务条款或当地法律法规的行为。
@@ -148,42 +148,46 @@ environment:
 
 ### 在线画图功能
 
-- 内置在线画图工作台，支持生成、图片编辑与多图组图编辑
-- 支持 `gpt-image-2`、`gpt-image-2.5-flare`、`gpt-image-2.5-sunburst`，以及符合账号条件时的 `codex-gpt-image-2` 与套餐兼容入口
-- 编辑模式支持参考图上传
-- 前端固定每次生成一张，支持多张参考图编辑
+- 内置在线画图工作台与创作空间，支持文生图、图片编辑、多图组图编辑及可编辑 PPT / PSD 生成
+- 支持 `gpt-image-2`、`gpt-image-2.5-flare`、`gpt-image-2.5-sunburst` 等动态发现的网页图片模型，以及符合账号条件时的 `codex-gpt-image-2` 与套餐兼容入口
+- 支持图片分辨率校准与 fal.ai Real-ESRGAN 超分放大，详见 [图片分辨率与超分](./docs/image-resolution.md)
+- 编辑模式支持参考图上传，前端固定每次生成一张，支持多张参考图编辑
 - 本地保存图片会话历史，支持回看、删除和清空
-- 支持服务端缓存图片URL
+- 支持服务端缓存图片 URL，以及 R2 / S3 远程图片存储
 - 图片生成进度追踪，超时后由后台自动尝试恢复原任务的图片结果
 - 图片懒加载与滚动位置记忆，优化大量图片场景性能
 
 ### 号池管理功能
 
-- 自动刷新账号邮箱、类型、额度和恢复时间（异步进度追踪）
-- 轮询可用账号执行图片生成与图片编辑
-- 遇到 Token 失效类错误时自动剔除无效 Token
-- 定时检查限流账号并自动刷新
+- 自动刷新账号邮箱、类型、额度和恢复时间（异步进度追踪），列表实时展示账号在途任务数与冷却状态
+- 支持按优先级与权重调度可用账号执行图片生成、图片编辑与文本对话，详见 [账号调度](./docs/account-scheduling.md)
+- 遇到 Token 失效类错误时自动剔除或标记异常账号，定时检查限流账号并自动刷新
 - 支持密码重新登录恢复异常账号，刷新后可自动重登
-- 支持网页端配置全局 HTTP / HTTPS / SOCKS5 / SOCKS5H 代理
-- 支持 WARP / FlareSolverr 稳定代理运行时
+- 支持多种导入方式：文本 / TXT 导入（兼容三段式 `邮箱----密码----二步验证密钥` 自动密码与 TOTP 登录、四段式及逐行 Access Token，详见 [账号文本导入](./docs/account-import.md)）、Session JSON、Codex `auth.json` / `account.json`、浏览器 OAuth 登录、Grok Web 账号导入，以及 CPA / `sub2api` 远程接口导入
+- 全渠道导入自动去重：ChatGPT / Codex 按 `user_id`、`email`、JWT `sub` 与 `refresh_token` 识别重复账号（兼容页面导入、API Key 接口、OAuth、CPA 与 `sub2api`），重复导入时保留原号池标识、调度配置与统计并优先保留更新的 Token；Grok 支持按 `sso_token`、`email` / `user_id` 去重
+- 支持网页端配置全局 HTTP / HTTPS / SOCKS5 / SOCKS5H 代理与 WARP / FlareSolverr 稳定代理运行时
+- 支持飞书机器人低配额提醒，详见 [配额提醒说明](./docs/quota-alerts.md)
+- 支持请求日志与图片素材追踪，可按账号、渠道、模型、状态与请求 ID 筛选排查，详见 [请求日志](./docs/request-logs.md)
 - 支持搜索、筛选、批量刷新、导出、手动编辑和清理账号
-- 支持四种导入方式：本地 CPA JSON 文件导入、远程 CPA 服务器导入、`sub2api` 服务器导入、`access_token` 导入
-- TXT 上传和粘贴兼容 `邮箱----密码----二步验证密钥----Access Token`，也兼容「卡密 N:」前缀和逐行 Token，详见[账号文本导入](./docs/account-import.md)。
-- 支持在设置页配置 `sub2api` 服务器，筛选并批量导入其中的 OpenAI OAuth 账号
 
 ### 图片管理
 
-- 支持图片预览、日期与标签筛选、批量下载和删除。
-- 支持统一设置本地图片保留时长，最低 1 小时，到期自动清理，保留生成记录和调用日志。
-- 图片有效期适用于已有和新增本地图片，WebDAV 远程副本不受影响。
+- 支持图片预览、日期与标签筛选、批量下载和删除
+- 支持统一设置图片保留时长（最低 1 小时），到期自动同步清理本地与 R2 / S3 图片，保留生成记录、调用日志和 WebDAV 远程副本
 
 ## 项目文档
 
 - [部署与升级](./docs/deployment.md)
 - [账号文本导入](./docs/account-import.md)
+- [账号调度](./docs/account-scheduling.md)
+- [图片模型目录与账号权限](./docs/model-catalog.md)
 - [图片 2.5 网页生图接入](./docs/image-models-2.5.md)
+- [图片分辨率与超分](./docs/image-resolution.md)
+- [创作空间（PPT / PSD）](./docs/creative-files.md)
 - [Grok 接入](./docs/grok-integration.md)
 - [图片有效期](./docs/image-retention.md)
+- [请求日志](./docs/request-logs.md)
+- [配额提醒说明](./docs/quota-alerts.md)
 - [Docker 一键更新与回滚](./docs/version-updates.md)
 
 ## API

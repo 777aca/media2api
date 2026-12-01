@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { filterPoolRows, grokStatus, mergeImageAccountActivity, parseGrokAccounts, partitionPoolRows, poolRows } from "./account-pool";
+import { filterPoolRows, formatAccountAge, grokStatus, imageQuotaDisplay, mergeImageAccountActivity, parseAccountCreatedAt, parseGrokAccounts, partitionPoolRows, poolRows, sortPoolRows } from "./account-pool";
 import type { Account } from "./api";
 
 const openai: Account[] = [
@@ -28,6 +28,44 @@ test("Grok request counts accept only nonnegative integers and default old respo
     assert.equal(account.requestInflight, expected);
   }
 });
+
+test("account age uses UTC or the supplied offset and counts only completed days", () => {
+  const createdAt = parseAccountCreatedAt("2026-11-26 02:17:00");
+  assert.equal(createdAt?.toISOString(), "2026-11-26T02:17:00.000Z");
+  assert.deepEqual(parseAccountCreatedAt("2026-11-26T10:17:00+08:00"), createdAt);
+  assert.deepEqual(parseAccountCreatedAt("2026-11-26T02:17:00Z"), createdAt);
+  assert.deepEqual(parseAccountCreatedAt(Date.parse("2026-11-26T02:17:00Z") / 1000), createdAt);
+  assert.equal(formatAccountAge(createdAt, Date.parse("2026-11-27T02:16:59Z")), "0 天");
+  assert.equal(formatAccountAge(createdAt, Date.parse("2026-11-27T02:17:00Z")), "1 天");
+  assert.equal(formatAccountAge(createdAt, Date.parse("2026-11-25T02:17:00Z")), "0 天");
+  for (const value of [undefined, "", "invalid", 0, Infinity]) {
+    assert.equal(formatAccountAge(parseAccountCreatedAt(value), Date.now()), "—");
+  }
+});
+
+test("image quota uses a real total or a labelled sync baseline when available", () => {
+  const imageLimit = { feature_name: "image_gen", remaining: 16 };
+  assert.deepEqual(imageQuotaDisplay({ quota: 13, limits_progress: [{ ...imageLimit, total: 20 }] }),
+    { remaining: 13, total: 20 });
+  assert.deepEqual(imageQuotaDisplay({ quota: 13, limits_progress: [imageLimit] }),
+    { remaining: 13, total: 16, baselineLabel: "上次同步剩余额度" });
+  assert.deepEqual(imageQuotaDisplay({ quota: 0, limits_progress: [imageLimit] }),
+    { remaining: 0, total: 16, baselineLabel: "上次同步剩余额度" });
+  for (const limits_progress of [undefined, [null], [{ ...imageLimit, remaining: "16" }]]) {
+    assert.deepEqual(imageQuotaDisplay({ quota: 0, limits_progress }), { remaining: null });
+  }
+  assert.deepEqual(imageQuotaDisplay({ quota: 0, limits_progress: [{ ...imageLimit, remaining: 0 }] }), { remaining: 0 });
+  assert.deepEqual(imageQuotaDisplay({ quota: 17, limits_progress: [imageLimit] }), { remaining: 17 });
+});
+
+test("image polling updates the quota baseline even when remaining quota stays the same", () => {
+  const active = { ...openai[0], quota: 13, image_inflight: 0 };
+  const limits = (remaining: number) => [{ feature_name: "image_gen", remaining }];
+  const current = [{ ...active, limits_progress: limits(16) }];
+  const updated = mergeImageAccountActivity(current, [{ ...active, limits_progress: limits(20) }]);
+  assert.deepEqual(imageQuotaDisplay(updated[0]), { remaining: 13, total: 20, baselineLabel: "上次同步剩余额度" });
+  assert.equal(mergeImageAccountActivity(updated, [{ ...active, limits_progress: limits(20) }]), updated);
+});
 const grok = parseGrokAccounts({ items: [
   { id: "same-id", name: "Video studio", email: "grok@example.test", tier: "heavy", enabled: true, status: "active", quotas: { video: { remaining: 0 } } },
   { id: "disabled", name: "Paused", enabled: false, status: "reauth_required" },
@@ -52,6 +90,37 @@ test("search, channel, tier and status filters compose across both pools", () =>
   assert.deepEqual(partitionPoolRows(rows.slice(1, 3)), { tokens: ["codex-test"], grokIds: ["same-id"] });
 });
 
+test("age sorting compares creation times across channels and leaves unknown dates last", () => {
+  const rows = poolRows([
+    { ...openai[0], created_at: "2026-11-26 02:17:00" },
+    { ...openai[1], created_at: "2026-11-26T11:17:00+08:00" },
+  ], [
+    { ...grok[0], createdAt: Date.parse("2026-11-26T02:17:00Z") / 1000 },
+    grok[1],
+  ], 0);
+  const [old, recent, sameAge, unknown] = rows;
+
+  assert.equal(sortPoolRows(rows, null), rows);
+  assert.deepEqual(sortPoolRows(rows, { column: "age", direction: "descending" }), [old, sameAge, recent, unknown]);
+  assert.deepEqual(sortPoolRows(rows, { column: "age", direction: "ascending" }), [recent, old, sameAge, unknown]);
+  assert.deepEqual(rows, [old, recent, sameAge, unknown]);
+});
+
+test("quota sorting compares remaining image counts and distinguishes zero from unknown", () => {
+  const rows = poolRows([
+    { ...openai[0], limits_progress: [{ feature_name: "image_gen", remaining: 4, total: 4 }] },
+    openai[1],
+    { ...openai[1], access_token: "known-empty", limits_progress: [{ feature_name: "image_gen", remaining: 0 }] },
+  ], [
+    { ...grok[0], quotas: { image_pro: { remaining: 8, total: 80 } } },
+    { ...grok[1], quotas: { weekly: { remaining: 9000, total: 10000 } } },
+  ], 0);
+  const [four, unknown, empty, eight, weeklyOnly] = rows;
+
+  assert.deepEqual(sortPoolRows(rows, { column: "quota", direction: "descending" }), [eight, four, empty, unknown, weeklyOnly]);
+  assert.deepEqual(sortPoolRows(rows, { column: "quota", direction: "ascending" }), [empty, four, eight, unknown, weeklyOnly]);
+});
+
 test("log account links can search stable IDs without searching access tokens", () => {
   const rows = poolRows([{ ...openai[0], pool_account_id: "pool-stable-id" }], grok, 0);
   assert.equal(filterPoolRows(rows, "pool-stable-id", "all", "all", "all").length, 1);
@@ -70,9 +139,14 @@ test("Grok statuses respect disabled, reauthentication and cooldown boundaries",
 test("invalid external rows are skipped and missing quotas stay unknown", () => {
   assert.deepEqual(parseGrokAccounts(null), []);
   assert.deepEqual(parseGrokAccounts({ items: [null, {}, { id: 4 }] }), []);
-  const parsed = parseGrokAccounts({ items: [{ id: "valid", enabled: "false", quotas: { chat: { remaining: "oops" }, image: { remaining: 0 } } }] })[0];
+  const parsed = parseGrokAccounts({ items: [{ id: "valid", enabled: "false", quotas: {
+    chat: { remaining: "oops", total: -1 },
+    image: { remaining: 0 },
+    fast: { remaining: 5, total: 30 },
+  } }] })[0];
   assert.equal(parsed.enabled, false);
   assert.equal(parsed.name, "Grok 账号");
-  assert.equal(parsed.quotas.chat.remaining, null);
-  assert.equal(parsed.quotas.image.remaining, 0);
+  assert.deepEqual(parsed.quotas.chat, { remaining: null, total: null });
+  assert.deepEqual(parsed.quotas.image, { remaining: 0, total: null });
+  assert.deepEqual(parsed.quotas.fast, { remaining: 5, total: 30 });
 });

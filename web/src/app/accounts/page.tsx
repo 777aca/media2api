@@ -3,11 +3,14 @@
 import { clearImageCooldown } from "@/lib/generation-runtime";
 import { GrokAccountRow, grokAccountPath, useGrokAccounts, fetchGrokActivity } from "@/components/grok-accounts";
 import { AccountActivityBadge, activityRowClass, activityActionClass, useActivityPolling } from "@/components/account-activity";
-import { channelLabels, filterPoolRows, mergeImageAccountActivity, partitionPoolRows, poolRows, type PoolRow } from "@/lib/account-pool";
+import { channelLabels, filterPoolRows, formatAccountAge, imageQuotaDisplay, mergeImageAccountActivity, parseAccountCreatedAt, partitionPoolRows, poolRows, sortPoolRows, type PoolRow, type PoolSort } from "@/lib/account-pool";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ComponentProps } from "react";
 import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   Ban,
   CheckCircle2,
   ChevronLeft,
@@ -27,6 +30,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { AccountDetails, AccountQuotaMeter } from "@/components/account-pool-display";
 import { DeleteConfirmDialog } from "@/components/delete-confirm-dialog";
 import { ModelCatalog } from "@/components/model-catalog";
 import { Badge } from "@/components/ui/badge";
@@ -84,6 +88,11 @@ const accountStatusOptions: { label: string; value: AccountStatus | "all" }[] = 
   { label: "禁用", value: "禁用" },
 ];
 
+const sortableColumns = [
+  { key: "age", label: "存活天数", width: "w-24", title: "按存活时间排序，每满 24 小时计 1 天" },
+  { key: "quota", label: "额度", width: "w-56", title: "按剩余生图次数排序，Grok 使用 image_pro 额度" },
+] as const;
+
 const statusMeta: Record<
   AccountStatus,
   {
@@ -113,10 +122,6 @@ function formatCompact(value: number) {
   return String(value);
 }
 
-function formatQuota(account: Account) {
-  return String(Math.max(0, account.quota));
-}
-
 function formatRestoreAt(value?: string | null) {
   if (!value) {
     return { absolute: "—", relative: "" };
@@ -144,12 +149,6 @@ function formatRestoreAt(value?: string | null) {
 function formatQuotaSummary(accounts: Account[]) {
   const availableAccounts = accounts.filter((account) => account.status === "正常");
   return formatCompact(availableAccounts.reduce((sum, account) => sum + Math.max(0, account.quota), 0));
-}
-
-function maskToken(token?: string) {
-  if (!token) return "—";
-  if (token.length <= 18) return token;
-  return `${token.slice(0, 16)}...${token.slice(-8)}`;
 }
 
 function downloadTokens(accounts: Account[]) {
@@ -213,6 +212,7 @@ function AccountsPageContent() {
   }, []);
   const [typeFilter, setTypeFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState<AccountStatus | "all">("all");
+  const [sort, setSort] = useState<PoolSort | null>(null);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState("10");
   const [editingAccount, setEditingAccount] = useState<Account | null>(null);
@@ -293,10 +293,11 @@ function AccountsPageContent() {
     () => filterPoolRows(rows, query, channelFilter, typeFilter, statusFilter),
     [rows, query, channelFilter, typeFilter, statusFilter],
   );
+  const sortedAccounts = useMemo(() => sortPoolRows(filteredAccounts, sort), [filteredAccounts, sort]);
   const pageCount = Math.max(1, Math.ceil(filteredAccounts.length / Number(pageSize)));
   const safePage = Math.min(page, pageCount);
   const startIndex = (safePage - 1) * Number(pageSize);
-  const currentRows = filteredAccounts.slice(startIndex, startIndex + Number(pageSize));
+  const currentRows = sortedAccounts.slice(startIndex, startIndex + Number(pageSize));
   const isSelected = (row: PoolRow) => row.kind === "grok"
     ? selectedGrokIds.includes(row.account.id) : selectedIds.includes(row.account.access_token);
   const selectedRows = rows.filter(isSelected);
@@ -728,6 +729,15 @@ function AccountsPageContent() {
     setEditWeight(String(account.weight ?? DEFAULT_ACCOUNT_WEIGHT));
   };
 
+  const copyAccountToken = async (token: string) => {
+    try {
+      await navigator.clipboard.writeText(token);
+      toast.success("Token 已复制");
+    } catch {
+      toast.error("复制 Token 失败");
+    }
+  };
+
   const handleTestAccountProxy = async () => {
     const candidate = editProxy.trim();
     if (!candidate) {
@@ -776,6 +786,14 @@ function AccountsPageContent() {
     const { tokens, grokIds } = partitionPoolRows(currentRows);
     setSelectedIds(prev => checked ? Array.from(new Set([...prev, ...tokens])) : prev.filter(id => !tokens.includes(id)));
     setSelectedGrokIds(prev => checked ? Array.from(new Set([...prev, ...grokIds])) : prev.filter(id => !grokIds.includes(id)));
+  };
+
+  const changeSort = (column: PoolSort["column"]) => {
+    setSort(previous => ({
+      column,
+      direction: previous?.column === column && previous.direction === "descending" ? "ascending" : "descending",
+    }));
+    setPage(1);
   };
 
   const refreshRows = async (targetRows: PoolRow[]) => {
@@ -898,13 +916,16 @@ function AccountsPageContent() {
       )}
 
       <Dialog open={Boolean(editingAccount)} onOpenChange={(open) => { if (!open && !isUpdating) setEditingAccount(null); }}>
-        <DialogContent showCloseButton={false} className="rounded-2xl p-6">
+        <DialogContent showCloseButton={false} className="max-h-[90dvh] overflow-y-auto rounded-2xl p-6">
           <DialogHeader className="gap-2">
-            <DialogTitle>编辑账户</DialogTitle>
+            <DialogTitle>账户详情</DialogTitle>
             <DialogDescription className="text-sm leading-6">
               修改账号状态、调度设置和专属代理。
             </DialogDescription>
           </DialogHeader>
+          {editingAccount && (
+            <AccountDetails email={editingAccount.email} createdAt={parseAccountCreatedAt(editingAccount.created_at)} />
+          )}
           <div className="space-y-4">
             <div className="space-y-2">
               <label className="text-sm font-medium text-stone-700">状态</label>
@@ -980,6 +1001,17 @@ function AccountsPageContent() {
             </div>
           </div>
           <DialogFooter className="pt-2">
+            {editingAccount && (
+              <Button
+                type="button"
+                variant="ghost"
+                className="sm:mr-auto"
+                onClick={() => void copyAccountToken(editingAccount.access_token)}
+              >
+                <Copy className="size-4" />
+                复制 Token
+              </Button>
+            )}
             <Button
               variant="secondary"
               className="h-10 rounded-xl bg-stone-100 px-5 text-stone-700 hover:bg-stone-200"
@@ -1177,7 +1209,7 @@ function AccountsPageContent() {
             </div>
 
             <div className="isolate overflow-x-auto">
-              <table className="w-full min-w-[1360px] text-left">
+              <table className="w-full min-w-[1280px] text-left">
                 <thead className="whitespace-nowrap border-b border-stone-100 text-[11px] text-stone-400 uppercase tracking-[0.18em]">
                   <tr>
                     <th className="w-12 px-4 py-3">
@@ -1187,15 +1219,32 @@ function AccountsPageContent() {
                         onCheckedChange={(checked) => toggleSelectAll(checked === true)}
                       />
                     </th>
-                    <th className="w-56 px-4 py-3">账号</th>
+                    <th className="w-56 px-4 py-3">账号邮箱</th>
                     <th className="w-28 px-4 py-3">等级</th>
                     <th className="w-24 px-4 py-3">渠道类型</th>
                     <th className="min-w-24 px-3 py-3">状态</th>
                     <th className="w-20 px-3 py-3 text-center" title="数值越大越先使用">优先级</th>
                     <th className="w-20 px-3 py-3 text-center" title="同优先级按权重比例分配请求">权重</th>
-                    <th className="w-56 px-4 py-3">账号信息</th>
-                    <th className="w-32 px-4 py-3">创建时间</th>
-                    <th className="w-24 px-4 py-3">额度</th>
+                    {sortableColumns.map(({ key, label, width, title }) => {
+                      const direction = sort?.column === key ? sort.direction : undefined;
+                      const SortIcon = direction === "ascending" ? ArrowUp : direction === "descending" ? ArrowDown : ArrowUpDown;
+                      return (
+                        <th key={key} scope="col" aria-sort={direction} className={cn(width, "px-4 py-3")}>
+                          <button
+                            type="button"
+                            title={title}
+                            onClick={() => changeSort(key)}
+                            className={cn(
+                              "inline-flex cursor-pointer items-center gap-1 rounded-sm hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+                              direction && "text-foreground",
+                            )}
+                          >
+                            {label}
+                            <SortIcon className="size-3 shrink-0" aria-hidden="true" />
+                          </button>
+                        </th>
+                      );
+                    })}
                     <th className="w-40 px-4 py-3">恢复时间</th>
                     <th className="w-16 px-3 py-3">在途</th>
                     <th className="w-16 px-3 py-3">成功</th>
@@ -1205,7 +1254,7 @@ function AccountsPageContent() {
                 </thead>
                 <tbody>
                   {currentRows.map((row) => {
-                    if (row.kind === "grok") return <GrokAccountRow key={row.key} account={row.account} status={row.status}
+                    if (row.kind === "grok") return <GrokAccountRow key={row.key} account={row.account} status={row.status} now={cooldownNow}
                       selected={isSelected(row)} onSelect={checked => setSelectedGrokIds(prev => checked ? Array.from(new Set([...prev, row.account.id])) : prev.filter(id => id !== row.account.id))}
                       busy={poolBusy} onChange={change => { void grok.mutate([change]); }}
                       onDelete={() => openDeleteConfirm([], "删除账户", row.account.name, [row.account.id])} />;
@@ -1213,6 +1262,7 @@ function AccountsPageContent() {
                     const status = statusMeta[account.status];
                     const StatusIcon = status.icon;
                     const inflight = account.image_inflight ?? 0;
+                    const createdAt = parseAccountCreatedAt(account.created_at);
 
                     return (
                       <tr
@@ -1232,22 +1282,10 @@ function AccountsPageContent() {
                             }}
                           />
                         </td>
-                        <td className="whitespace-nowrap px-4 py-3">
-                          <div className="flex items-center gap-2">
-                            <span className="font-medium tracking-tight text-stone-700">
-                              {maskToken(account.access_token)}
-                            </span>
-                            <button
-                              type="button"
-                              className="rounded-lg p-1 text-stone-400 transition hover:bg-stone-100 hover:text-stone-700"
-                              onClick={() => {
-                                void navigator.clipboard.writeText(account.access_token);
-                                toast.success("token 已复制");
-                              }}
-                            >
-                              <Copy className="size-4" />
-                            </button>
-                          </div>
+                        <td className="max-w-56 px-4 py-3">
+                          <p className="truncate font-medium text-foreground" title={account.email || undefined}>
+                            {account.email || "—"}
+                          </p>
                           <AccountActivityBadge count={inflight} quotaLimited={account.quota <= 0 || account.status === "限流"} />
                         </td>
                         <td className="px-4 py-3">
@@ -1282,24 +1320,11 @@ function AccountsPageContent() {
                         <td className="whitespace-nowrap px-3 py-3 text-center tabular-nums text-stone-500">
                           {account.weight ?? DEFAULT_ACCOUNT_WEIGHT}
                         </td>
-                        <td className="px-4 py-3">
-                          <div className="text-xs leading-5 text-stone-500">{account.email ?? "—"}</div>
-                        </td>
-                        <td className="whitespace-nowrap px-4 py-3 text-xs leading-5 text-stone-500">
-                          {(() => {
-                            const raw = account.created_at;
-                            if (!raw) return "—";
-                            try {
-                              const d = new Date(raw + "Z");
-                              if (isNaN(d.getTime())) return String(raw).slice(0, 10);
-                              return d.toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
-                            } catch { return String(raw).slice(0, 10); }
-                          })()}
+                        <td className="whitespace-nowrap px-4 py-3 text-xs tabular-nums text-stone-500">
+                          {formatAccountAge(createdAt, cooldownNow)}
                         </td>
                         <td className="px-4 py-3">
-                          <Badge variant="info" className="rounded-md">
-                            {formatQuota(account)}
-                          </Badge>
+                          <AccountQuotaMeter label="图片额度" unit=" 次" {...imageQuotaDisplay(account)} />
                         </td>
                         <td className="px-4 py-3 text-xs leading-5 text-stone-500">
                           {(() => {
@@ -1341,7 +1366,8 @@ function AccountsPageContent() {
                               className="rounded-lg p-2 transition hover:bg-stone-100 hover:text-stone-700"
                               onClick={() => openEditDialog(account)}
                               disabled={isUpdating || poolBusy}
-                              aria-label="编辑账户"
+                              aria-label="账户详情与编辑"
+                              title="账户详情与编辑"
                             >
                               <Pencil className="size-4" />
                             </button>

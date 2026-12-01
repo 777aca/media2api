@@ -1,5 +1,7 @@
+import json
 from pathlib import Path
 import tempfile
+import tracemalloc
 import unittest
 from unittest.mock import patch
 
@@ -29,6 +31,49 @@ class LogDiagnosticsTests(unittest.TestCase):
         for values in ({'page': 0}, {'page_size': 0}, {'page_size': 101}):
             with self.assertRaises(ValueError):
                 self.logs.query(**values)
+
+    def test_large_log_query_keeps_memory_below_file_size(self):
+        payload = '测试' * 16_384
+        with self.logs.path.open('w', encoding='utf-8') as source:
+            for index in range(256):
+                row = {'id': str(index), 'type': 'call', 'detail': {'request_text': payload}}
+                source.write(json.dumps(row, ensure_ascii=False) + '\n')
+
+        tracemalloc.start()
+        try:
+            result = self.logs.query(type='call', page=2, page_size=3)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        self.assertEqual(result['total'], 256)
+        self.assertEqual([item['id'] for item in result['items']], ['252', '251', '250'])
+        self.assertLess(peak, 6 * 1024 * 1024)
+
+    def test_reversed_blocks_preserve_legacy_id_and_skip_invalid_rows(self):
+        first = '{"type":"call","summary":"legacy"}'
+        large = json.dumps({'id': 'large', 'type': 'call', 'summary': '测试\u2028' * 50_000}, ensure_ascii=False)
+        self.logs.path.write_bytes(first.encode() + b'\r\ninvalid\xff\n\n' + large.encode())
+
+        result = self.logs.query(type='call')
+        legacy_id = self.logs._legacy_id(first, 0)
+        self.assertEqual(result['total'], 2)
+        self.assertEqual([item['id'] for item in result['items']], ['large', legacy_id])
+        self.assertEqual(result['items'][0]['summary'], '测试\u2028' * 50_000)
+        self.assertEqual(self.logs.delete([legacy_id]), {'removed': 1})
+        self.assertEqual(self.logs.list(limit=1)[0]['id'], 'large')
+        self.assertTrue(self.logs.path.read_bytes().startswith(b'invalid\xff\n\n'))
+
+    def test_failed_delete_keeps_original_file(self):
+        self.logs.add('call', 'keep on failure')
+        original = self.logs.path.read_bytes()
+        target = self.logs.list()[0]['id']
+
+        with patch.object(Path, 'replace', side_effect=PermissionError), self.assertRaises(PermissionError):
+            self.logs.delete([target])
+
+        self.assertEqual(self.logs.path.read_bytes(), original)
+        self.assertEqual(list(self.logs.path.parent.iterdir()), [self.logs.path])
 
     def test_unknown_model_and_counts_are_not_inferred_from_urls(self):
         call = LoggedCall({}, '/v1/chat/completions', 'alias', 'chat', request_params={'n': 2})

@@ -1,6 +1,8 @@
 """Keep image execution diagnostics inside their corresponding call log."""
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 
 DIAGNOSTIC_FIELDS = (
     "image_child_id", "channel", "error_category", "phase", "retry_count",
@@ -129,31 +131,35 @@ def is_legacy_task_log(item: dict) -> bool:
     return item.get("summary") == "生图任务状态" and legacy_call_key(item) is not None
 
 
-def legacy_task_companions(items: list[dict]) -> dict[str, list[dict]]:
-    """Match exact owner/endpoint/job IDs; never infer identity from time or prompt."""
+def index_legacy_tasks(items: Iterable[dict]) -> dict[tuple[str, str, str], dict[str, dict]]:
+    """Keep only the latest diagnostic fields for each child of a logged call."""
     diagnostics: dict[tuple[str, str, str], dict[str, dict]] = {}
-    for item in items:  # newest first: preserve the latest diagnostic per child
-        if is_legacy_task_log(item):
-            child_id = item["detail"].get("image_child_id")
-            if isinstance(child_id, str) and child_id:
-                diagnostics.setdefault(legacy_call_key(item), {}).setdefault(child_id, item)
-    return {
-        item["id"]: list(diagnostics[key].values())
-        for item in items
-        if not is_legacy_task_log(item) and (key := legacy_call_key(item)) in diagnostics
-    }
-
-
-def collapse_legacy_task_logs(items: list[dict]) -> list[dict]:
-    companions = legacy_task_companions(items)
-    matched_keys = {legacy_call_key(item) for item in items if item["id"] in companions}
-    result = []
+    call_keys: set[tuple[str, str, str]] = set()
+    # Rows arrive oldest first. Moving a replaced child to the end preserves
+    # the order of the latest diagnostics when the call is displayed.
     for item in items:
-        if is_legacy_task_log(item) and legacy_call_key(item) in matched_keys:
+        key = legacy_call_key(item)
+        if key is None:
             continue
-        if item["id"] in companions and not item["detail"].get("image_tasks"):
-            tasks = [{field: child["detail"].get(field) for field in DIAGNOSTIC_FIELDS}
-                     for child in companions[item["id"]]]
-            item = {**item, "detail": with_task_diagnostics(item["detail"], tasks)}
-        result.append(item)
-    return result
+        if not is_legacy_task_log(item):
+            call_keys.add(key)
+            continue
+        detail = item["detail"]
+        child_id = detail.get("image_child_id")
+        if isinstance(child_id, str) and child_id:
+            children = diagnostics.setdefault(key, {})
+            children.pop(child_id, None)
+            children[child_id] = {field: detail.get(field) for field in DIAGNOSTIC_FIELDS}
+    return {key: children for key, children in diagnostics.items() if key in call_keys}
+
+
+def collapse_legacy_task_log(item: dict, companions: dict[tuple[str, str, str], dict[str, dict]]) -> dict | None:
+    children = companions.get(legacy_call_key(item))
+    if children is None:
+        return item
+    if is_legacy_task_log(item):
+        return None
+    if item["detail"].get("image_tasks"):
+        return item
+    tasks = [dict(child) for child in reversed(children.values())]
+    return {**item, "detail": with_task_diagnostics(item["detail"], tasks)}

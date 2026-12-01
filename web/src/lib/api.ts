@@ -42,11 +42,7 @@ export type Account = {
   quota: number;
   email?: string | null;
   user_id?: string | null;
-  limits_progress?: Array<{
-    feature_name?: string;
-    remaining?: number;
-    reset_after?: string;
-  }>;
+  limits_progress?: unknown;
   default_model_slug?: string | null;
   restore_at?: string | null;
   success: number;

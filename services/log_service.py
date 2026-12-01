@@ -3,12 +3,18 @@ from __future__ import annotations
 import hashlib
 import json
 import itertools
+import os
 import re
+import shutil
+import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from threading import Lock
+from typing import Any, BinaryIO
 from uuid import uuid4
 
 from fastapi import HTTPException
@@ -16,7 +22,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from services.config import DATA_DIR
-from services.image_call_logging import collapse_legacy_task_logs, is_legacy_task_log, legacy_call_key
+from services.image_call_logging import collapse_legacy_task_log, index_legacy_tasks, is_legacy_task_log, legacy_call_key
 from services.request_log import sanitize_request_parameters
 from services.protocol.error_response import anthropic_error_response, openai_error_response
 from utils.helper import anthropic_sse_stream, sse_json_stream
@@ -51,26 +57,80 @@ def _display_log_time(value: object) -> object:
         return value
 
 
+def _reverse_log_lines(file: BinaryIO, end: int) -> Iterator[bytes]:
+    if not end:
+        return
+    file.seek(end - 1)
+    if file.read(1) == b"\n":
+        end -= 1
+
+    # Keep split records as fragments so a large row spanning many blocks is
+    # joined once. Splitting before decoding also handles UTF-8 across blocks.
+    fragments: list[bytes] = []
+    while end:
+        start = max(0, end - 128 * 1024)
+        file.seek(start)
+        lines = file.read(end - start).split(b"\n")
+        if len(lines) == 1:
+            fragments.append(lines[0])
+        else:
+            fragments.append(lines[-1])
+            yield b"".join(reversed(fragments))
+            yield from reversed(lines[1:-1])
+            fragments = [lines[0]]
+        end = start
+    yield b"".join(reversed(fragments))
+
+
 class LogService:
     def __init__(self, path: Path):
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._read_lock = Lock()
+        self._write_lock = Lock()
 
     @staticmethod
     def _legacy_id(raw_line: str, line_number: int) -> str:
         payload = f"{line_number}:{raw_line}".encode("utf-8", errors="ignore")
         return hashlib.sha1(payload).hexdigest()[:24]
 
-    def _parse_line(self, raw_line: str, line_number: int) -> dict[str, Any] | None:
+    def _parse_line(self, raw_line: bytes, line_number: int) -> dict[str, Any] | None:
         try:
-            item = json.loads(raw_line)
+            text = raw_line.removesuffix(b"\n").removesuffix(b"\r").decode("utf-8")
+            item = json.loads(text)
         except Exception:
             return None
         if not isinstance(item, dict):
             return None
         parsed = dict(item)
-        parsed["id"] = str(parsed.get("id") or self._legacy_id(raw_line, line_number))
+        parsed["id"] = str(parsed.get("id") or self._legacy_id(text, line_number))
         return parsed
+
+    def _iter_items(self) -> Iterator[dict[str, Any]]:
+        try:
+            source = self.path.open("rb")
+        except FileNotFoundError:
+            return
+        with source:
+            # Use one file size for both passes while new requests append logs.
+            end = os.fstat(source.fileno()).st_size
+            line_count = 0
+
+            def forward_items() -> Iterator[dict[str, Any]]:
+                nonlocal line_count
+                while line := source.readline(end - source.tell()):
+                    item = self._parse_line(line, line_count)
+                    line_count += 1
+                    if item is not None:
+                        yield item
+
+            companions = index_legacy_tasks(forward_items())
+            for line_number, line in enumerate(_reverse_log_lines(source, end)):
+                item = self._parse_line(line, line_count - line_number - 1)
+                if item is not None:
+                    item = collapse_legacy_task_log(item, companions)
+                    if item is not None:
+                        yield item
 
     @staticmethod
     def _serialize_item(item: dict[str, Any]) -> str:
@@ -94,10 +154,11 @@ class LogService:
 
     @staticmethod
     def _matches_filters(item: dict[str, Any], *, type: str = "", start_date: str = "", end_date: str = "") -> bool:
-        t = str(item.get("time") or "")
-        day = t[:10]
         if type and item.get("type") != type:
             return False
+        if not (start_date or end_date):
+            return True
+        day = str(_display_log_time(item.get("time")) or "")[:10]
         if start_date and day < start_date:
             return False
         if end_date and day > end_date:
@@ -115,26 +176,17 @@ class LogService:
             "summary": summary,
             "detail": detail or data,
         }
-        with self.path.open("a", encoding="utf-8") as file:
+        with self._write_lock, self.path.open("a", encoding="utf-8") as file:
             file.write(self._serialize_item(item) + "\n")
 
     def list(self, type: str = "", start_date: str = "", end_date: str = "", limit: int = 200) -> list[dict[str, Any]]:
-        if not self.path.exists():
-            return []
-        lines = self.path.read_text(encoding="utf-8").splitlines()
-        parsed = []
-        for line_number in range(len(lines) - 1, -1, -1):
-            item = self._parse_line(lines[line_number], line_number)
-            if item is not None:
-                parsed.append(item)
         items: list[dict[str, Any]] = []
-        for item in collapse_legacy_task_logs(parsed):
-            item = self._display_item(item)
-            if not self._matches_filters(item, type=type, start_date=start_date, end_date=end_date):
-                continue
-            items.append(item)
-            if len(items) >= limit:
-                break
+        with self._read_lock, closing(self._iter_items()) as entries:
+            for item in entries:
+                if self._matches_filters(item, type=type, start_date=start_date, end_date=end_date):
+                    items.append(self._display_item(item))
+                    if len(items) >= limit:
+                        break
         return items
 
     def query(self, *, type: str = "", start_date: str = "", end_date: str = "",
@@ -144,42 +196,61 @@ class LogService:
         from services.log_diagnostics import matches_diagnostics
         if page < 1 or not 1 <= page_size <= 100:
             raise ValueError("page must be >= 1 and page_size must be 1..100")
-        items = [item for item in self.list(type, start_date, end_date, limit=float("inf"))
-                 if matches_diagnostics(item, status=status, channel=channel, model=model,
-                                        account=account, task_type=task_type, q=q)]
         offset = (page - 1) * page_size
-        return {"items": items[offset:offset + page_size], "total": len(items),
-                "page": page, "page_size": page_size}
+        page_end = offset + page_size
+        filter_diagnostics = bool(status or channel or model or account or task_type or q)
+        items: list[dict[str, Any]] = []
+        total = 0
+        with self._read_lock:
+            for item in self._iter_items():
+                if not self._matches_filters(item, type=type, start_date=start_date, end_date=end_date):
+                    continue
+                if filter_diagnostics and not matches_diagnostics(
+                    item, status=status, channel=channel, model=model, account=account, task_type=task_type, q=q,
+                ):
+                    continue
+                if offset <= total < page_end:
+                    items.append(self._display_item(item))
+                total += 1
+        return {"items": items, "total": total, "page": page, "page_size": page_size}
 
     def delete(self, ids: list[str]) -> dict[str, int]:
         target_ids = {str(item or "").strip() for item in ids if str(item or "").strip()}
-        if not self.path.exists() or not target_ids:
+        if not target_ids:
             return {"removed": 0}
-        lines = self.path.read_text(encoding="utf-8").splitlines()
-        # Deleting a visible call must not make its old diagnostic rows reappear.
-        companion_keys = {
-            legacy_call_key(item) for index, line in enumerate(lines)
-            if (item := self._parse_line(line, index)) is not None
-            and item["id"] in target_ids and not is_legacy_task_log(item)
-        } - {None}
-        kept_lines: list[str] = []
-        removed = 0
-        for line_number, raw_line in enumerate(lines):
-            item = self._parse_line(raw_line, line_number)
-            if item is None:
-                kept_lines.append(raw_line)
-                continue
-            if str(item.get("id") or "") in target_ids or (
-                is_legacy_task_log(item) and legacy_call_key(item) in companion_keys
-            ):
-                removed += 1
-                continue
-            kept_lines.append(self._serialize_item(item))
-        content = "\n".join(kept_lines)
-        if content:
-            content += "\n"
-        self.path.write_text(content, encoding="utf-8")
-        return {"removed": removed}
+        with self._read_lock, self._write_lock:
+            if not self.path.exists():
+                return {"removed": 0}
+            removed = 0
+            temporary_path = None
+            try:
+                with self.path.open("rb") as source:
+                    # Removing a call also removes the legacy diagnostics attached to it.
+                    companion_keys = {
+                        legacy_call_key(item) for index, line in enumerate(source)
+                        if (item := self._parse_line(line, index)) is not None
+                        and item["id"] in target_ids and not is_legacy_task_log(item)
+                    } - {None}
+                    source.seek(0)
+                    with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as output:
+                        temporary_path = Path(output.name)
+                        for index, line in enumerate(source):
+                            item = self._parse_line(line, index)
+                            if item is None:
+                                output.write(line)
+                            elif item["id"] in target_ids or (
+                                is_legacy_task_log(item) and legacy_call_key(item) in companion_keys
+                            ):
+                                removed += 1
+                            else:
+                                output.write((self._serialize_item(item) + "\n").encode("utf-8"))
+                if removed:
+                    shutil.copymode(self.path, temporary_path)
+                    temporary_path.replace(self.path)
+                return {"removed": removed}
+            finally:
+                if temporary_path is not None:
+                    temporary_path.unlink(missing_ok=True)
 
 
 log_service = LogService(DATA_DIR / "logs.jsonl")

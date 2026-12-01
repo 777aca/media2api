@@ -1,16 +1,18 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { RefreshCw, Trash2 } from "lucide-react";
+import { Info, RefreshCw, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { httpRequest } from "@/lib/request";
-import { parseGrokAccounts, type GrokAccount } from "@/lib/account-pool";
+import { formatAccountAge, parseAccountCreatedAt, parseGrokAccounts, type GrokAccount } from "@/lib/account-pool";
 import type { AccountStatus } from "@/lib/api";
 import { AccountActivityBadge, activityRowClass, activityActionClass, mergeActivity } from "./account-activity";
+import { AccountDetails, AccountQuotaMeter } from "./account-pool-display";
 import { cn } from "@/lib/utils";
 
 export async function fetchGrokActivity() {
@@ -71,24 +73,51 @@ export function useGrokAccounts() {
   return { accounts, loading, busy, error, revision, reload, mutate, applyActivity };
 }
 
-export function GrokAccountRow({ account: a, status, selected, onSelect, busy, onChange, onDelete }: {
-  account: GrokAccount; status: AccountStatus; selected: boolean; onSelect: (checked: boolean) => void;
+export function GrokAccountRow({ account: a, status, now, selected, onSelect, busy, onChange, onDelete }: {
+  account: GrokAccount; status: AccountStatus; now: number; selected: boolean; onSelect: (checked: boolean) => void;
   busy: boolean; onChange: (change: Mutation) => void; onDelete: () => void;
 }) {
   const active = a.requestInflight > 0;
+  const createdAt = parseAccountCreatedAt(a.createdAt);
+  const quotas = Object.entries(a.quotas);
+  const emailLabel = a.email || a.name;
   return <tr className={cn("group border-b border-border/70 text-sm text-muted-foreground", active ? activityRowClass : "hover:bg-secondary/30")}>
     <td className="px-4 py-3"><Checkbox aria-label={`选择 ${a.name}`} checked={selected} onCheckedChange={value => onSelect(value === true)} /></td>
-    <td className="max-w-56 px-4 py-3"><p className="truncate font-medium text-foreground" title={a.name}>{a.name}</p><AccountActivityBadge count={a.requestInflight} kind="request" /><p className="mt-1 text-[10px]">SSO 凭据已加密</p></td>
+    <td className="max-w-56 px-4 py-3">
+      <p className="truncate font-medium text-foreground" title={emailLabel}>{emailLabel}</p>
+      <AccountActivityBadge count={a.requestInflight} kind="request" />
+    </td>
     <td className="px-4 py-3"><Select value={a.tier} disabled={busy} onValueChange={tier => onChange({ path: grokAccountPath(a.id), method: "PATCH", body: { tier } })}><SelectTrigger aria-label={`${a.name}账号等级`} className="h-7 w-28 border-0 bg-secondary/50 px-2 text-xs"><SelectValue /></SelectTrigger><SelectContent>{[["auto", "自动 / Basic"], ["basic", "Basic"], ["super", "Super"], ["heavy", "Heavy"]].map(([v,l]) => <SelectItem key={v} value={v}>{l}</SelectItem>)}</SelectContent></Select></td>
     <td className="px-4 py-3"><Badge variant="outline" className="whitespace-nowrap rounded-md">Grok Web</Badge></td>
     <td className="px-3 py-3"><Badge variant={status === "正常" ? "success" : status === "禁用" ? "secondary" : status === "限流" ? "warning" : "danger"} className="whitespace-nowrap rounded-md">{a.enabled && a.status === "reauth_required" ? "需要登录" : status}</Badge></td>
     <td className="px-3 py-3 text-center">—</td><td className="px-3 py-3 text-center">—</td>
-    <td className="px-4 py-3 text-xs">{a.email || "—"}</td>
-    <td className="whitespace-nowrap px-4 py-3 text-xs">{a.createdAt ? new Date(a.createdAt * 1000).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "—"}</td>
-    <td className="min-w-40 px-4 py-3"><div className="flex flex-wrap gap-1">{Object.entries(a.quotas).map(([name, quota]) => <span key={name} className="whitespace-nowrap rounded bg-secondary px-1.5 py-0.5 text-[10px]">{name} {quota.remaining ?? "—"}</span>)}{!Object.keys(a.quotas).length && <span className="whitespace-nowrap text-xs">尚未同步</span>}</div></td>
+    <td className="whitespace-nowrap px-4 py-3 text-xs tabular-nums">{formatAccountAge(createdAt, now)}</td>
+    <td className="px-4 py-3">
+      {quotas.length ? (
+        <div className="grid grid-cols-[auto_1fr] items-center gap-x-2 gap-y-1">
+          {quotas.map(([name, quota]) => (
+            <div className="contents" key={name}>
+              <span className="whitespace-nowrap text-xs">{name}</span>
+              <AccountQuotaMeter label={`${name} 额度`} remaining={quota.remaining} total={quota.total} showRemaining={name !== "weekly" || !quota.total} />
+            </div>
+          ))}
+        </div>
+      ) : <span className="whitespace-nowrap text-xs">尚未同步</span>}
+    </td>
     <td className="px-4 py-3 text-xs">{status === "限流" ? new Date(a.cooldownUntil * 1000).toLocaleString("zh-CN") : "—"}</td>
     <td className="px-3 py-3 tabular-nums" title="当前在途请求数（含对话、图片和视频）">{a.requestInflight}</td><td className="px-3 py-3">—</td><td className="px-3 py-3">—</td>
     <td className={cn("sticky right-0 z-10 px-4 py-3 before:pointer-events-none before:absolute before:inset-y-0 before:left-0 before:w-px before:bg-border", active ? activityActionClass : "bg-card group-hover:bg-secondary")}><div className="flex items-center gap-1">
+      <Dialog>
+        <DialogTrigger asChild>
+          <Button variant="ghost" size="icon" className="size-8" aria-label={`查看 ${a.name} 的账户详情`} title="账户详情">
+            <Info className="size-3.5" />
+          </Button>
+        </DialogTrigger>
+        <DialogContent aria-describedby={undefined}>
+          <DialogHeader><DialogTitle>{a.name}</DialogTitle></DialogHeader>
+          <AccountDetails email={a.email} createdAt={createdAt} />
+        </DialogContent>
+      </Dialog>
       <Button variant="ghost" size="icon" className="size-8" aria-label={`同步 ${a.name}`} disabled={busy} onClick={() => onChange({ path: `${grokAccountPath(a.id)}/sync` })}><RefreshCw className="size-3.5" /></Button>
       <Button variant="ghost" size="sm" className="h-8 px-2 text-xs" disabled={busy} onClick={() => onChange({ path: grokAccountPath(a.id), method: "PATCH", body: { enabled: !a.enabled } })}>{a.enabled ? "禁用" : "启用"}</Button>
       <Button variant="ghost" size="icon" className="size-8 hover:text-destructive" aria-label={`删除 ${a.name}`} disabled={busy} onClick={onDelete}><Trash2 className="size-3.5" /></Button>
