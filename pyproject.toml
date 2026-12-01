@@ -1,6 +1,6 @@
 [project]
 name = "media2api"
-version = "0.1.20"
+version = "0.1.21"
 description = "media2api image generation, editing, and ChatGPT account management API"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -19,9 +19,6 @@ dependencies = [
     "websockets>=15,<16",
     "cryptography>=46,<48",
 ]
-
-[project.optional-dependencies]
-super-resolution = ["onnxruntime>=1.23,<2", "numpy>=2,<3"]
 
 [dependency-groups]
 dev = []

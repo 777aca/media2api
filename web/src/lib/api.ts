@@ -165,8 +165,6 @@ export type ProxyRuntimeResponse = {
 
 export type ImageCalibrationSettings = {
   enabled: boolean;
-  provider?: "worker" | "fal";
-  worker_url: string;
   timeout_secs: number;
   fal_key_source?: "settings" | null;
   fal_api_key?: string | null;
@@ -940,10 +938,9 @@ export async function testProxyClearance(targetUrl?: string) {
   });
 }
 
-export async function testImageCalibration(settings: ImageCalibrationSettings) {
-  const { enabled, provider, worker_url, timeout_secs } = settings;
+export async function testImageCalibration() {
   const value: unknown = await httpRequest("/api/image-calibration/test", {
-    method: "POST", body: { enabled, provider, worker_url, timeout_secs },
+    method: "POST",
   });
   if (typeof value !== "object" || value === null || !("ok" in value) || typeof value.ok !== "boolean" || !("message" in value) || typeof value.message !== "string") throw new Error("超分检查返回格式错误");
   return { ok: value.ok, message: value.message };

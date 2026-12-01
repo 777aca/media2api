@@ -9,7 +9,7 @@ import httpx
 from PIL import Image
 
 from services import fal_esrgan
-from services.image_calibration import calibrate_image, worker_ready
+from services.image_calibration import calibrate_image
 from services.image_resolution import calibration_settings
 
 
@@ -17,7 +17,7 @@ JOB_ID = "00000000-0000-4000-8000-000000000001"
 JOB_URL = f"{fal_esrgan.MODEL_URL}/requests/{JOB_ID}"
 IMAGE_URL = "https://v3b.fal.media/files/test.png"
 TEST_API_KEY = "test-saved-key"
-SETTINGS = calibration_settings({"enabled": True, "provider": "fal", "fal_api_key": TEST_API_KEY})
+SETTINGS = calibration_settings({"enabled": True, "fal_api_key": TEST_API_KEY})
 
 
 def png(size, mode="RGB"):
@@ -105,14 +105,9 @@ class FalCalibrationTests(unittest.TestCase):
         self.assertEqual(result.data, source)
         self.assertEqual(result.metadata["processing_status"], "fallback")
 
-    def test_settings_and_non_billable_checks(self):
-        self.assertEqual(calibration_settings({"enabled": True})["provider"], "worker")
-        with self.assertRaises(ValueError):
-            calibration_settings({"provider": "unknown"})
-        unconfigured = calibration_settings({"enabled": True, "provider": "fal"})
+    def test_missing_saved_key_does_not_submit_inference(self):
+        unconfigured = calibration_settings({"enabled": True})
         with mock.patch.object(fal_esrgan.httpx, "Client") as client, mock.patch.dict(os.environ, {"FAL_KEY": "test-env-key"}):
-            self.assertTrue(worker_ready(SETTINGS)["ok"])
-            self.assertFalse(worker_ready(unconfigured)["ok"])
             source = png((128, 128))
             for target, processing in [("128x128", "none"), ("160x160", "resize")]:
                 self.assertEqual(calibrate_image(source, target, unconfigured).metadata["processing"], processing)

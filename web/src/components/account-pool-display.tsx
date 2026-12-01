@@ -31,7 +31,7 @@ export function AccountQuotaMeter({
   label,
   remaining,
   total,
-  baselineLabel = "总额度",
+  baselineLabel,
   unit = "",
   showRemaining = true,
 }: {
@@ -42,29 +42,23 @@ export function AccountQuotaMeter({
   unit?: string;
   showRemaining?: boolean;
 }) {
-  let percentage = remaining === 0 ? 0 : null;
-  if (remaining !== null && total && remaining <= total) {
-    percentage = (remaining / total) * 100;
-  }
-  const value = remaining === null ? "—" : `${remaining}${unit}`;
+  const used = remaining !== null && total != null && total > 0 && remaining >= 0 && remaining <= total
+    ? total - remaining
+    : null;
+  const percentage = used !== null && total ? (used / total) * 100 : null;
   const percentageLabel = percentage === null ? "—" : `${Math.round(percentage)}%`;
-  let detail = `剩余 ${percentageLabel}`;
-  if (remaining === null) {
-    detail = "剩余量未知";
-  } else if (percentage === null) {
-    detail = `剩余 ${value}，比例未知`;
-  } else if (total && showRemaining) {
-    detail = `剩余 ${remaining} / ${total}${unit}，以${baselineLabel}计算`;
-  }
+  const detail = used === null
+    ? "已用比例未知"
+    : `已用 ${percentageLabel}（${used} / ${total}${unit}${baselineLabel ? `，以${baselineLabel}计算` : ""}）`;
   const title = `${label} ${detail}`;
 
   return (
     <div className="flex min-w-36 items-center gap-2 whitespace-nowrap text-xs tabular-nums" title={title}>
-      {showRemaining && remaining !== null && <span className="text-muted-foreground">{value}</span>}
+      {showRemaining && remaining !== null && <span className="text-muted-foreground">剩余 {remaining}{unit}</span>}
       <div
-        className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted"
+        className="h-1.5 min-w-8 flex-1 overflow-hidden rounded-full bg-muted"
         role={percentage === null ? undefined : "meter"}
-        aria-label={percentage === null ? undefined : label}
+        aria-label={percentage === null ? undefined : `${label}已用比例`}
         aria-valuemin={percentage === null ? undefined : 0}
         aria-valuemax={percentage === null ? undefined : 100}
         aria-valuenow={percentage ?? undefined}
@@ -75,7 +69,7 @@ export function AccountQuotaMeter({
           <div className="h-full rounded-full bg-emerald-600 dark:bg-emerald-500" style={{ width: `${percentage}%` }} />
         )}
       </div>
-      <span className="w-8 text-right font-medium text-foreground">{percentageLabel}</span>
+      <span className="text-right font-medium text-foreground">已用 {percentageLabel}</span>
     </div>
   );
 }

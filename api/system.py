@@ -10,8 +10,6 @@ from pydantic import BaseModel, ConfigDict
 from api.support import require_admin, require_identity, resolve_image_base_url
 from services.backup_service import BackupError, backup_service
 from services.config import config
-from services.image_calibration import worker_ready
-from services.image_resolution import calibration_settings
 from services.image_service import (
     compress_images,
     delete_images,
@@ -94,14 +92,15 @@ def create_router(app_version: str) -> APIRouter:
             raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
 
     @router.post("/api/image-calibration/test")
-    async def test_image_calibration(body: dict[str, object], authorization: str | None = Header(default=None)):
+    async def test_image_calibration(authorization: str | None = Header(default=None)):
         require_admin(authorization)
         try:
             saved_key = config.get_image_calibration_settings().get("fal_api_key")
-            settings = calibration_settings({**body, "fal_api_key": saved_key})
         except ValueError as exc:
             raise HTTPException(400, detail={"error": str(exc)}) from exc
-        return await run_in_threadpool(worker_ready, settings)
+        if saved_key:
+            return {"ok": True, "message": "已保存 fal API 密钥，有效性在实际超分时验证。"}
+        return {"ok": False, "message": "请填写并保存 fal API 密钥。"}
 
     @router.get("/api/quota-alerts")
     async def get_quota_alerts(authorization: str | None = Header(default=None)):

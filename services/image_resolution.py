@@ -2,12 +2,11 @@
 from __future__ import annotations
 
 import re
-from urllib.parse import urlsplit
 
 MIN_PIXELS = 655_360
 MAX_PIXELS = 8_294_400
 MAX_EDGE = 3840
-DEFAULT_CALIBRATION = {"enabled": False, "provider": "worker", "worker_url": "http://127.0.0.1:3310", "timeout_secs": 300}
+DEFAULT_CALIBRATION = {"enabled": False, "timeout_secs": 300}
 
 
 class ImageSizeError(ValueError):
@@ -61,15 +60,9 @@ def calibration_settings(value: object, *, current_fal_key: str = "") -> dict[st
     settings = {**DEFAULT_CALIBRATION, **{k: v for k, v in source.items() if k in DEFAULT_CALIBRATION}}
     if not isinstance(settings["enabled"], bool):
         raise ValueError("分辨率校准开关必须为布尔值")
-    if settings["provider"] not in ("worker", "fal"):
-        raise ValueError("超分服务必须为 worker 或 fal")
-    url = settings["worker_url"]
-    if not isinstance(url, str):
-        raise ValueError("超分服务地址必须为 HTTP(S) URL")
-    parsed = urlsplit(url.strip())
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
-        raise ValueError("超分服务地址必须为不含凭据和查询参数的 HTTP(S) URL")
-    settings["worker_url"] = url.strip().rstrip("/")
+    # A self-hosted deployment must explicitly enable calibration before sending images to fal.ai.
+    if source.get("provider") == "worker" or ("provider" not in source and "worker_url" in source):
+        settings["enabled"] = False
     timeout = settings["timeout_secs"]
     if type(timeout) is not int or not 1 <= timeout <= 600:
         raise ValueError("超分超时必须是 1 至 600 的整数秒")

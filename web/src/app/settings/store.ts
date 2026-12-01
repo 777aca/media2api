@@ -382,7 +382,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
 
   setImageCalibrationField: (key, value) => {
     set((state) => state.config ? { config: { ...state.config, image_calibration: {
-      enabled: false, provider: "worker", worker_url: "http://127.0.0.1:3310", timeout_secs: 300,
+      enabled: false, timeout_secs: 300,
       ...state.config.image_calibration, [key]: value,
     } } } : {});
   },

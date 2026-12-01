@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import base64
 import io
 import os
@@ -14,11 +13,10 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from services.config import config
-from services.image_calibration import calibrate_image, calibration_mode, worker_ready
+from services.image_calibration import calibrate_image, calibration_mode
 from services.image_resolution import DEFAULT_CALIBRATION, ImageSizeError, calibration_settings, validate_image_size
 from test.legacy_image_task_fixture import ImageTaskService
 from services.protocol import conversation
-from services.super_resolution_worker import create_worker
 from utils.image_tokens import count_image_output_items_tokens
 
 
@@ -50,7 +48,7 @@ class ImageResolutionTests(unittest.TestCase):
 
     def test_settings_are_validated(self):
         self.assertEqual(calibration_settings(None), DEFAULT_CALIBRATION)
-        for fields in [{"enabled": "yes"}, {"worker_url": "file:///tmp/model"}, {"worker_url": "http://user:secret@localhost"}, {"timeout_secs": 0}, {"timeout_secs": True}, {"timeout_secs": 601}]:
+        for fields in [{"enabled": "yes"}, {"timeout_secs": 0}, {"timeout_secs": True}, {"timeout_secs": 601}]:
             with self.subTest(fields=fields), self.assertRaises(ValueError):
                 calibration_settings(fields)
 
@@ -61,12 +59,12 @@ class ImageCalibrationTests(unittest.TestCase):
 
     def test_disabled_auto_and_already_large_preserve_bytes(self):
         source = png()
-        with mock.patch("services.image_calibration.super_resolve") as worker:
+        with mock.patch("services.image_calibration.super_resolve") as upscale:
             for size, enabled in [("2048x2048", False), ("auto", True), (None, True), ("256x256", True)]:
                 result = calibrate_image(source, size, {**self.settings, "enabled": enabled})
                 self.assertEqual(result.data, source)
                 self.assertEqual(result.metadata["processing"], "none")
-            worker.assert_not_called()
+            upscale.assert_not_called()
 
     def test_resize_preserves_aspect_and_alpha(self):
         result = calibrate_image(png((1024, 768)), "1536x864", self.settings)
@@ -76,16 +74,16 @@ class ImageCalibrationTests(unittest.TestCase):
         self.assertEqual(result.metadata["processing"], "resize")
         self.assertEqual(result.metadata["source_size"], "1024x768")
 
-    def test_super_resolution_uses_four_times_result_and_keeps_alpha(self):
-        with mock.patch("services.image_calibration.super_resolve", return_value=png((2048, 2048), "RGB")) as worker:
+    def test_super_resolution_uses_target_size_and_keeps_alpha(self):
+        with mock.patch("services.image_calibration.super_resolve", return_value=png((1152, 1152), "RGB")) as upscale:
             result = calibrate_image(png(), "2048x1152", self.settings)
-        worker.assert_called_once()
+        self.assertEqual(upscale.call_args.kwargs["target_size"], (2048, 1152))
         self.assertEqual(result.metadata["actual_size"], "1152x1152")
         self.assertEqual(result.metadata["processing"], "super_resolution")
         with Image.open(io.BytesIO(result.data)) as image:
             self.assertEqual(image.getchannel("A").getextrema(), (127, 127))
 
-    def test_worker_errors_and_invalid_outputs_fall_back(self):
+    def test_fal_errors_and_invalid_outputs_fall_back(self):
         source = png()
         for exception in [TimeoutError(), ConnectionError(), ValueError()]:
             with self.subTest(error=type(exception)), mock.patch("services.image_calibration.super_resolve", side_effect=exception):
@@ -116,31 +114,6 @@ class ImageCalibrationTests(unittest.TestCase):
         self.assertEqual(count_image_output_items_tokens(url_outputs, "1536x864"), expected)
         from services.protocol.openai_v1_response import image_output_items
         self.assertEqual(image_output_items("synthetic", outputs)[0]["processing"], "resize")
-
-    def test_unavailable_health_does_not_leak_exception_details(self):
-        with mock.patch("services.image_calibration.requests.Session.get", side_effect=RuntimeError("secret")):
-            status = worker_ready(self.settings)
-        self.assertFalse(status["ok"])
-        self.assertNotIn("secret", status["message"])
-
-    def test_health_distinguishes_missing_and_rejected_worker_secret(self):
-        with TestClient(create_worker(upscaler=mock.Mock(), secret="worker-test-value")) as client:
-            def check_ready(_url, *, headers, **_kwargs):
-                return client.get("/health/ready", headers=headers)
-
-            with mock.patch("services.image_calibration.requests.Session.get", side_effect=check_ready):
-                for secret, expected_hint in [("", "为主 API 设置"), ("incorrect-test-value", "主 API 和超分服务")]:
-                    with self.subTest(expected_hint=expected_hint), mock.patch.dict(os.environ, {"SUPER_RESOLUTION_WORKER_SECRET": secret}):
-                        status = worker_ready(self.settings)
-                        self.assertFalse(status["ok"])
-                        self.assertIn("HTTP 401", status["message"])
-                        self.assertIn(expected_hint, status["message"])
-                        self.assertIn("SUPER_RESOLUTION_WORKER_SECRET", status["message"])
-                        self.assertNotIn("incorrect-test-value", status["message"])
-                        self.assertNotIn("worker-test-value", status["message"])
-
-                with mock.patch.dict(os.environ, {"SUPER_RESOLUTION_WORKER_SECRET": "worker-test-value"}):
-                    self.assertTrue(worker_ready(self.settings)["ok"])
 
     def test_task_rejects_invalid_size_before_start(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -184,17 +157,46 @@ class ImageCalibrationTests(unittest.TestCase):
 
 
 class ImageCalibrationAPITests(unittest.TestCase):
+    def test_legacy_worker_requires_reenabling_while_fal_settings_are_preserved(self):
+        from api.system import create_router
+
+        app = FastAPI()
+        app.include_router(create_router("test"))
+        client = TestClient(app, headers={"Authorization": f"Bearer {config.auth_key}"})
+        legacy = {"enabled": True, "timeout_secs": 180, "worker_url": "http://worker:3310", "fal_api_key": "test-saved-key"}
+        for provider, enabled in (({}, False), ({"provider": "worker"}, False), ({"provider": "fal"}, True)):
+            with (
+                self.subTest(provider=provider),
+                tempfile.TemporaryDirectory() as directory,
+                mock.patch.object(config, "path", Path(directory) / "config.json"),
+                mock.patch.object(config, "data", {**config.data, "image_calibration": {**legacy, **provider}}),
+            ):
+                public = client.get("/api/settings").json()["config"]["image_calibration"]
+                self.assertEqual(public, {"enabled": enabled, "timeout_secs": 180, "fal_key_source": "settings"})
+                source = png()
+                if not enabled:
+                    with mock.patch("services.fal_esrgan.upscale") as upscale:
+                        result = calibrate_image(source, "2048x2048", config.get_image_calibration_settings())
+                        self.assertEqual(result.data, source)
+                        upscale.assert_not_called()
+                saved = client.post("/api/settings", json={"image_calibration": {"enabled": True}})
+                self.assertEqual(saved.status_code, 200)
+                self.assertEqual(config._load()["image_calibration"], {
+                    "enabled": True, "timeout_secs": 180, "fal_api_key": "test-saved-key",
+                })
+
     def test_fal_key_is_write_only_and_can_be_rotated_or_cleared(self):
         from api.system import create_router
 
         app = FastAPI()
         app.include_router(create_router("test"))
         client = TestClient(app)
-        settings = {**DEFAULT_CALIBRATION, "provider": "fal"}
+        settings = DEFAULT_CALIBRATION
         save_url = "/api/settings"
         check_url = "/api/image-calibration/test"
         submitted = {"image_calibration": {**settings, "fal_api_key": "test-id:test-secret"}}
         self.assertEqual(client.post(save_url, json=submitted).status_code, 401)
+        self.assertEqual(client.post(check_url).status_code, 401)
 
         headers = {"Authorization": f"Bearer {config.auth_key}"}
         with (
@@ -213,7 +215,9 @@ class ImageCalibrationAPITests(unittest.TestCase):
                 self.assertEqual(calibration["fal_key_source"], "settings")
                 self.assertNotIn("fal_api_key", calibration)
                 self.assertNotIn("test-id:test-secret", response.text)
-            self.assertTrue(client.post(check_url, json=settings, headers=headers).json()["ok"])
+            checked = client.post(check_url, headers=headers)
+            self.assertTrue(checked.json()["ok"])
+            self.assertNotIn("test-id:test-secret", checked.text)
 
             for field in ({"timeout_secs": 180}, {"fal_api_key": "  "}):
                 self.assertEqual(client.post(save_url, json={"image_calibration": field}, headers=headers).status_code, 200)
@@ -243,61 +247,3 @@ class ImageCalibrationAPITests(unittest.TestCase):
                 self.assertEqual(response.status_code, 400, response.text)
                 self.assertEqual(response.json()["error"]["param"], "size")
             account.assert_not_called()
-
-    def test_health_endpoint_requires_admin_and_tests_unsaved_settings(self):
-        from api.system import create_router
-        app = FastAPI()
-        app.include_router(create_router("test"))
-        client = TestClient(app)
-        self.assertEqual(client.post("/api/image-calibration/test", json=DEFAULT_CALIBRATION).status_code, 401)
-        with mock.patch("api.system.require_admin"), mock.patch("api.system.worker_ready", return_value={"ok": True, "message": "ready"}) as ready:
-            response = client.post("/api/image-calibration/test", json={**DEFAULT_CALIBRATION, "worker_url": "http://candidate:3310"})
-            self.assertEqual(response.status_code, 200)
-            self.assertEqual(ready.call_args.args[0]["worker_url"], "http://candidate:3310")
-
-
-class WorkerTests(unittest.TestCase):
-    def test_authenticated_ready_and_inference(self):
-        engine = mock.Mock()
-        engine.upscale.return_value = png((32, 32))
-        with TestClient(create_worker(upscaler=engine, secret="test-secret")) as client:
-            self.assertEqual(client.get("/health/ready").status_code, 401)
-            headers = {"x-super-resolution-secret": "test-secret"}
-            self.assertEqual(client.get("/health/ready", headers=headers).status_code, 200)
-            result = client.post("/v1/super-resolution", content=png((8, 8)), headers=headers)
-            self.assertEqual(result.status_code, 200)
-            self.assertEqual(Image.open(io.BytesIO(result.content)).size, (32, 32))
-
-    def test_worker_missing_model_timeout_and_invalid_input(self):
-        with mock.patch("services.super_resolution_worker.Upscaler", side_effect=FileNotFoundError()):
-            with TestClient(create_worker(secret="")) as client:
-                self.assertEqual(client.get("/health/ready").status_code, 503)
-        for error, status in [(TimeoutError(), 504), (ValueError(), 422)]:
-            engine = mock.Mock()
-            engine.upscale.side_effect = error
-            with TestClient(create_worker(upscaler=engine, secret="")) as client:
-                self.assertEqual(client.post("/v1/super-resolution", content=b"bad").status_code, status)
-
-    def test_queue_is_bounded(self):
-        import httpx
-        import threading
-        gate = threading.Event()
-        entered = threading.Event()
-        engine = mock.Mock()
-        def slow(_data, _deadline):
-            entered.set()
-            gate.wait(5)
-            return png((16, 16))
-        engine.upscale.side_effect = slow
-        app = create_worker(upscaler=engine, secret="", max_queue=0)
-        async def exercise():
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-                first = asyncio.create_task(client.post("/v1/super-resolution", content=png((4, 4))))
-                try:
-                    self.assertTrue(await asyncio.to_thread(entered.wait, 3))
-                    second = await client.post("/v1/super-resolution", content=png((4, 4)))
-                    self.assertEqual(second.status_code, 503)
-                finally:
-                    gate.set()
-                self.assertEqual((await first).status_code, 200)
-        asyncio.run(exercise())
