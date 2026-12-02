@@ -60,6 +60,20 @@ class LegacyImageCallLoggingTests(unittest.TestCase):
         self.call(image_task_id="")
         self.assertEqual(len(self.logs.list(type="call")), 6)
 
+    def test_cached_index_merges_a_late_parent_and_updated_legacy_status(self):
+        self.status(phase="rejected", outcome="queued")
+        self.assertEqual(self.logs.query(type="call")["items"][0]["summary"], "生图任务状态")
+
+        self.call()
+        merged = self.logs.query(type="call")
+        self.assertEqual(merged["total"], 1)
+        self.assertEqual(merged["items"][0]["detail"]["image_tasks"][0]["phase"], "rejected")
+
+        self.status()
+        refreshed = self.logs.query(type="call")
+        self.assertEqual(refreshed["total"], 1)
+        self.assertEqual(refreshed["items"][0]["detail"]["image_tasks"][0]["phase"], "output_saved")
+
     def test_date_and_type_filters_still_apply_to_the_actual_call(self):
         self.status()
         self.call()

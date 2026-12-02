@@ -31,3 +31,5 @@
 `GET /api/logs` 保留管理员鉴权以及 `type`、`start_date`、`end_date`，新增 `status`、`channel`、`model`、`account`、`task_type`、`q`、`page`、`page_size`。
 
 响应：`{ "items": [], "total": 0, "page": 1, "page_size": 20 }`。页码从 1 开始，页大小为 1–100。日期按 UTC+8 筛选；模型和账号支持部分匹配。原有日志无需迁移，任务库新增诊断列由启动时兼容补充。
+
+服务首次查询时从 `data/logs.jsonl` 建立内存索引，常规追加时只索引新增记录。默认分页及仅按日期筛选时只读取当前页的详情，`total` 仍是符合条件的精确总数。按关键词或诊断字段筛选时会读取候选记录的详情。删除日志或替换文件后，下一次查询重建索引。

@@ -50,7 +50,7 @@ class LogDiagnosticsTests(unittest.TestCase):
         self.assertEqual([item['id'] for item in result['items']], ['252', '251', '250'])
         self.assertLess(peak, 6 * 1024 * 1024)
 
-    def test_reversed_blocks_preserve_legacy_id_and_skip_invalid_rows(self):
+    def test_index_preserves_legacy_id_and_skips_invalid_rows(self):
         first = '{"type":"call","summary":"legacy"}'
         large = json.dumps({'id': 'large', 'type': 'call', 'summary': '测试\u2028' * 50_000}, ensure_ascii=False)
         self.logs.path.write_bytes(first.encode() + b'\r\ninvalid\xff\n\n' + large.encode())
@@ -63,6 +63,53 @@ class LogDiagnosticsTests(unittest.TestCase):
         self.assertEqual(self.logs.delete([legacy_id]), {'removed': 1})
         self.assertEqual(self.logs.list(limit=1)[0]['id'], 'large')
         self.assertTrue(self.logs.path.read_bytes().startswith(b'invalid\xff\n\n'))
+
+    def test_warm_pagination_reuses_offsets_and_only_indexes_new_lines(self):
+        for number in range(100):
+            self.logs.add('call', str(number))
+        self.logs.add('account', 'account update')
+        self.assertEqual(self.logs.query(type='call')['total'], 100)
+
+        with patch.object(self.logs, '_parse_line', wraps=self.logs._parse_line) as parse:
+            page = self.logs.query(type='call', page=4, page_size=5)
+            self.assertEqual(page['total'], 100)
+            self.assertEqual([item['summary'] for item in page['items']], ['84', '83', '82', '81', '80'])
+            self.assertEqual(parse.call_count, 5)
+
+            parse.reset_mock()
+            self.logs.add('call', 'new')
+            updated = self.logs.query(type='call', page_size=1)
+            self.assertEqual(updated['total'], 101)
+            self.assertEqual(updated['items'][0]['summary'], 'new')
+            self.assertEqual(parse.call_count, 2)
+
+    def test_date_filters_read_only_rows_on_the_page(self):
+        with self.logs.path.open('w', encoding='utf-8') as source:
+            for day in ('2026-10-30', '2026-10-31', '2026-10-30'):
+                source.write(json.dumps({'type': 'call', 'time': f'{day} 10:00:00+08:00'}) + '\n')
+        self.logs.query(type='call')
+
+        with patch.object(self.logs, '_parse_line', wraps=self.logs._parse_line) as parse:
+            result = self.logs.query(type='call', start_date='2026-10-30', end_date='2026-10-30', page_size=1)
+            self.assertEqual(result['total'], 2)
+            self.assertEqual(len(result['items']), 1)
+            self.assertEqual(parse.call_count, 1)
+
+    def test_index_refreshes_after_a_partial_append_and_file_replacement(self):
+        self.logs.add('call', 'original')
+        with self.logs.path.open('ab') as source:
+            source.write(b'{"type":"call","summary":"not yet')
+            source.flush()
+            self.assertEqual(self.logs.query()['total'], 1)
+            source.write(b' complete"}\n')
+        self.assertEqual(self.logs.query()['total'], 2)
+
+        replaced = self.logs.path.with_suffix('.restored')
+        replaced.write_text('{"type":"call","summary":"restored"}\n', encoding='utf-8')
+        replaced.replace(self.logs.path)
+        result = self.logs.query()
+        self.assertEqual(result['total'], 1)
+        self.assertEqual(result['items'][0]['summary'], 'restored')
 
     def test_failed_delete_keeps_original_file(self):
         self.logs.add('call', 'keep on failure')

@@ -8,8 +8,9 @@ import re
 import shutil
 import tempfile
 import time
+from array import array
 from collections.abc import Iterator
-from contextlib import closing
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -57,29 +58,65 @@ def _display_log_time(value: object) -> object:
         return value
 
 
-def _reverse_log_lines(file: BinaryIO, end: int) -> Iterator[bytes]:
-    if not end:
-        return
-    file.seek(end - 1)
-    if file.read(1) == b"\n":
-        end -= 1
+@dataclass
+class _LogPositions:
+    offsets: array = field(default_factory=lambda: array("Q"))
+    lines: array = field(default_factory=lambda: array("Q"))
+    days: list[str] = field(default_factory=list)
 
-    # Keep split records as fragments so a large row spanning many blocks is
-    # joined once. Splitting before decoding also handles UTF-8 across blocks.
-    fragments: list[bytes] = []
-    while end:
-        start = max(0, end - 128 * 1024)
-        file.seek(start)
-        lines = file.read(end - start).split(b"\n")
-        if len(lines) == 1:
-            fragments.append(lines[0])
-        else:
-            fragments.append(lines[-1])
-            yield b"".join(reversed(fragments))
-            yield from reversed(lines[1:-1])
-            fragments = [lines[0]]
-        end = start
-    yield b"".join(reversed(fragments))
+    def add(self, offset: int, line: int, day: str) -> None:
+        self.offsets.append(offset)
+        self.lines.append(line)
+        self.days.append(day)
+
+    def __len__(self) -> int:
+        return len(self.offsets)
+
+    def newest(self, start: int = 0, end: int | None = None) -> Iterator[tuple[int, int, str]]:
+        stop = max(0, len(self) - end) if end is not None else 0
+        for index in range(len(self) - 1 - start, stop - 1, -1):
+            yield self.offsets[index], self.lines[index], self.days[index]
+
+    def discard(self, hidden: set[int]) -> None:
+        kept = 0
+        for index, offset in enumerate(self.offsets):
+            if offset in hidden:
+                continue
+            if kept != index:
+                self.offsets[kept] = offset
+                self.lines[kept] = self.lines[index]
+                self.days[kept] = self.days[index]
+            kept += 1
+        del self.offsets[kept:]
+        del self.lines[kept:]
+        del self.days[kept:]
+
+
+@dataclass
+class _LogIndex:
+    stat: os.stat_result
+    tail: bytes
+    line_count: int = 0
+    all_rows: _LogPositions = field(default_factory=_LogPositions)
+    by_type: dict[str, _LogPositions] = field(default_factory=dict)
+    days: dict[str, str] = field(default_factory=dict)
+    legacy_keys: set[tuple[str, str, str]] = field(default_factory=set)
+    companions: dict[tuple[str, str, str], dict[str, dict]] = field(default_factory=dict)
+
+    def positions(self, type: str) -> _LogPositions:
+        if not type:
+            return self.all_rows
+        return self.by_type.get(type) or _LogPositions()
+
+    def add(self, offset: int, line: int, item: dict) -> None:
+        day = str(_display_log_time(item.get("time")) or "")[:10]
+        day = self.days.setdefault(day, day)
+        self.all_rows.add(offset, line, day)
+        log_type = item.get("type")
+        if isinstance(log_type, str):
+            if log_type not in self.by_type:
+                self.by_type[log_type] = _LogPositions()
+            self.by_type[log_type].add(offset, line, day)
 
 
 class LogService:
@@ -88,6 +125,7 @@ class LogService:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._read_lock = Lock()
         self._write_lock = Lock()
+        self._index: _LogIndex | None = None
 
     @staticmethod
     def _legacy_id(raw_line: str, line_number: int) -> str:
@@ -106,31 +144,88 @@ class LogService:
         parsed["id"] = str(parsed.get("id") or self._legacy_id(text, line_number))
         return parsed
 
-    def _iter_items(self) -> Iterator[dict[str, Any]]:
-        try:
-            source = self.path.open("rb")
-        except FileNotFoundError:
-            return
-        with source:
-            # Use one file size for both passes while new requests append logs.
-            end = os.fstat(source.fileno()).st_size
-            line_count = 0
+    def _scan_rows(self, source: BinaryIO, end: int, start: int = 0, line: int = 0) -> Iterator[tuple[int, int, dict | None]]:
+        source.seek(start)
+        offset = start
+        while offset < end and (raw := source.readline(end - offset)):
+            yield offset, line, self._parse_line(raw, line)
+            offset += len(raw)
+            line += 1
 
-            def forward_items() -> Iterator[dict[str, Any]]:
-                nonlocal line_count
-                while line := source.readline(end - source.tell()):
-                    item = self._parse_line(line, line_count)
-                    line_count += 1
-                    if item is not None:
-                        yield item
+    def _build_index(self, source: BinaryIO, stat: os.stat_result, tail: bytes) -> _LogIndex:
+        index = _LogIndex(stat, tail)
+        legacy_offsets = {}
+        for offset, line, item in self._scan_rows(source, stat.st_size):
+            index.line_count = line + 1
+            if item is None:
+                continue
+            index.add(offset, line, item)
+            if is_legacy_task_log(item):
+                legacy_offsets[offset] = legacy_call_key(item)
 
-            companions = index_legacy_tasks(forward_items())
-            for line_number, line in enumerate(_reverse_log_lines(source, end)):
-                item = self._parse_line(line, line_count - line_number - 1)
-                if item is not None:
-                    item = collapse_legacy_task_log(item, companions)
-                    if item is not None:
-                        yield item
+        if legacy_offsets:
+            index.legacy_keys = set(legacy_offsets.values())
+            # Only calls that have old status rows can affect the merge.
+            index.companions = index_legacy_tasks(
+                item for _, _, item in self._scan_rows(source, stat.st_size)
+                if item is not None and legacy_call_key(item) in index.legacy_keys
+            )
+            hidden = {offset for offset, key in legacy_offsets.items() if key in index.companions}
+            if hidden:
+                index.all_rows.discard(hidden)
+                index.by_type[LOG_TYPE_CALL].discard(hidden)
+        return index
+
+    def _extend_index(self, source: BinaryIO, index: _LogIndex, end: int) -> bool:
+        for offset, line, item in self._scan_rows(source, end, index.stat.st_size, index.line_count):
+            index.line_count = line + 1
+            if item is None:
+                continue
+            if is_legacy_task_log(item) or (index.legacy_keys and legacy_call_key(item) in index.legacy_keys):
+                # A late legacy row or parent can change visibility of older rows.
+                return False
+            index.add(offset, line, item)
+        return True
+
+    def _load_index(self, source: BinaryIO) -> _LogIndex:
+        stat = os.fstat(source.fileno())
+        previous = self._index
+        same_file = previous is not None and os.path.samestat(stat, previous.stat)
+        if same_file and stat.st_size == previous.stat.st_size and stat.st_mtime_ns == previous.stat.st_mtime_ns:
+            return previous
+
+        self._index = None  # A failed scan must not leave a partly extended index in use.
+        tail_start = max(0, stat.st_size - 4096)
+        source.seek(tail_start)
+        tail = source.read(stat.st_size - tail_start)
+        if same_file and stat.st_size > previous.stat.st_size and previous.tail.endswith(b"\n"):
+            source.seek(previous.stat.st_size - len(previous.tail))
+            if source.read(len(previous.tail)) == previous.tail and self._extend_index(source, previous, stat.st_size):
+                previous.stat = stat
+                previous.tail = tail
+                self._index = previous
+                return previous
+        self._index = self._build_index(source, stat, tail)
+        return self._index
+
+    @contextmanager
+    def _indexed_source(self):
+        with self._read_lock:
+            try:
+                source = self.path.open("rb")
+            except FileNotFoundError:
+                self._index = None
+                yield None
+                return
+            with source:
+                yield source, self._load_index(source)
+
+    def _read_indexed_item(self, source: BinaryIO, index: _LogIndex, offset: int, line: int) -> dict | None:
+        source.seek(offset)
+        item = self._parse_line(source.readline(index.stat.st_size - offset), line)
+        if item is not None and index.companions:
+            return collapse_legacy_task_log(item, index.companions)
+        return item
 
     @staticmethod
     def _serialize_item(item: dict[str, Any]) -> str:
@@ -153,17 +248,8 @@ class LogService:
         return displayed
 
     @staticmethod
-    def _matches_filters(item: dict[str, Any], *, type: str = "", start_date: str = "", end_date: str = "") -> bool:
-        if type and item.get("type") != type:
-            return False
-        if not (start_date or end_date):
-            return True
-        day = str(_display_log_time(item.get("time")) or "")[:10]
-        if start_date and day < start_date:
-            return False
-        if end_date and day > end_date:
-            return False
-        return True
+    def _within_dates(day: str, start_date: str, end_date: str) -> bool:
+        return (not start_date or start_date <= day) and (not end_date or day <= end_date)
 
     def add(self, type: str, summary: str = "", detail: dict[str, Any] | None = None, **data: Any) -> None:
         if type == LOG_TYPE_CALL:
@@ -181,37 +267,64 @@ class LogService:
 
     def list(self, type: str = "", start_date: str = "", end_date: str = "", limit: int = 200) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
-        with self._read_lock, closing(self._iter_items()) as entries:
-            for item in entries:
-                if self._matches_filters(item, type=type, start_date=start_date, end_date=end_date):
-                    items.append(self._display_item(item))
-                    if len(items) >= limit:
-                        break
+        with self._indexed_source() as indexed:
+            if indexed is None:
+                return items
+            source, index = indexed
+            for offset, line, _ in index.positions(type).newest():
+                item = self._read_indexed_item(source, index, offset, line)
+                if item is None:
+                    continue
+                if start_date or end_date:
+                    day = str(_display_log_time(item.get("time")) or "")[:10]
+                    if not self._within_dates(day, start_date, end_date):
+                        continue
+                items.append(self._display_item(item))
+                if len(items) >= limit:
+                    break
         return items
 
     def query(self, *, type: str = "", start_date: str = "", end_date: str = "",
               status: str = "", channel: str = "", model: str = "", account: str = "",
               task_type: str = "", q: str = "", page: int = 1, page_size: int = 20) -> dict:
-        """Collapse historical rows and filter the entire log before pagination."""
+        """Return an exact count and the requested page of visible records."""
         from services.log_diagnostics import matches_diagnostics
         if page < 1 or not 1 <= page_size <= 100:
             raise ValueError("page must be >= 1 and page_size must be 1..100")
         offset = (page - 1) * page_size
         page_end = offset + page_size
         filter_diagnostics = bool(status or channel or model or account or task_type or q)
+        has_filters = bool(start_date or end_date or filter_diagnostics)
         items: list[dict[str, Any]] = []
         total = 0
-        with self._read_lock:
-            for item in self._iter_items():
-                if not self._matches_filters(item, type=type, start_date=start_date, end_date=end_date):
-                    continue
-                if filter_diagnostics and not matches_diagnostics(
-                    item, status=status, channel=channel, model=model, account=account, task_type=task_type, q=q,
-                ):
-                    continue
-                if offset <= total < page_end:
-                    items.append(self._display_item(item))
-                total += 1
+        with self._indexed_source() as indexed:
+            if indexed is None:
+                return {"items": items, "total": total, "page": page, "page_size": page_size}
+            source, index = indexed
+            rows = index.positions(type)
+            if not has_filters:
+                total = len(rows)
+                for position, line, _ in rows.newest(offset, page_end):
+                    item = self._read_indexed_item(source, index, position, line)
+                    if item is not None:
+                        items.append(self._display_item(item))
+            else:
+                for position, line, day in rows.newest():
+                    if not self._within_dates(day, start_date, end_date):
+                        continue
+                    on_page = offset <= total < page_end
+                    item = None
+                    if filter_diagnostics or on_page:
+                        item = self._read_indexed_item(source, index, position, line)
+                        if item is None:
+                            continue
+                    if filter_diagnostics and not matches_diagnostics(
+                        item, status=status, channel=channel, model=model, account=account, task_type=task_type, q=q,
+                    ):
+                        continue
+                    if on_page and item is not None:
+                        items.append(self._display_item(item))
+                    total += 1
         return {"items": items, "total": total, "page": page, "page_size": page_size}
 
     def delete(self, ids: list[str]) -> dict[str, int]:
@@ -247,6 +360,7 @@ class LogService:
                 if removed:
                     shutil.copymode(self.path, temporary_path)
                     temporary_path.replace(self.path)
+                    self._index = None
                 return {"removed": removed}
             finally:
                 if temporary_path is not None:
