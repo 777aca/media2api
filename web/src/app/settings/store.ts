@@ -30,6 +30,7 @@ import {
   type ProxyRuntimeClearanceMode,
   type ProxyRuntimeEgressMode,
   type ProxyRuntimeSettings,
+  type ContentRuleSettings,
   type SettingsConfig,
 } from "@/lib/api";
 
@@ -160,7 +161,14 @@ function normalizeConfig(rawConfig: SettingsConfig): SettingsConfig {
     base_url: typeof config.base_url === "string" ? config.base_url : "",
     global_system_prompt: String(config.global_system_prompt || ""),
     sensitive_words: Array.isArray(config.sensitive_words) ? config.sensitive_words : [],
+    content_rules: {
+      hard_policy_enabled: config.content_rules?.hard_policy_enabled === true,
+      distill_enabled: config.content_rules?.distill_enabled === true,
+      custom_keywords: Array.isArray(config.content_rules?.custom_keywords) ? config.content_rules.custom_keywords : [],
+      custom_regexes: Array.isArray(config.content_rules?.custom_regexes) ? config.content_rules.custom_regexes : [],
+    },
     ai_review: {
+      ...config.ai_review,
       enabled: Boolean(config.ai_review?.enabled),
       base_url: String(config.ai_review?.base_url || ""),
       api_key: String(config.ai_review?.api_key || ""),
@@ -282,6 +290,7 @@ type SettingsStore = {
   setBaseUrl: (value: string) => void;
   setGlobalSystemPrompt: (value: string) => void;
   setSensitiveWordsText: (value: string) => void;
+  setContentRuleField: <K extends keyof ContentRuleSettings>(key: K, value: ContentRuleSettings[K]) => void;
   setAIReviewField: (key: "enabled" | "base_url" | "api_key" | "model" | "prompt", value: string | boolean) => void;
   setImageStorageField: (key: keyof ImageStorageSettings, value: string | boolean) => void;
   copyBackupR2ToImageStorage: () => void;
@@ -423,6 +432,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
         global_system_prompt: String(config.global_system_prompt || "").trim(),
         sensitive_words: (config.sensitive_words || []).map((item) => String(item).trim()).filter(Boolean),
         ai_review: {
+          ...config.ai_review,
           enabled: Boolean(config.ai_review?.enabled),
           base_url: String(config.ai_review?.base_url || "").trim(),
           api_key: String(config.ai_review?.api_key || "").trim(),
@@ -571,6 +581,17 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
 
   setSensitiveWordsText: (value) => {
     set((state) => state.config ? { config: { ...state.config, sensitive_words: value.split("\n") } } : {});
+  },
+
+  setContentRuleField: (key, value) => {
+    set((state) => {
+      if (!state.config?.content_rules) {
+        return {};
+      }
+      return {
+        config: { ...state.config, content_rules: { ...state.config.content_rules, [key]: value } },
+      };
+    });
   },
 
   setAIReviewField: (key, value) => {

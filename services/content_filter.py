@@ -1,20 +1,14 @@
 from __future__ import annotations
 
-import re
-
 from curl_cffi import requests
 from fastapi import HTTPException
 
 from services.config import config
+from services.content_rules import BASE64_DATA_URI, RuleContext, match_request_rule
 from services.proxy_service import proxy_settings
 from utils.log import logger
 
 DEFAULT_REVIEW_PROMPT = "判断用户请求是否允许。只回答 ALLOW 或 REJECT。"
-
-# Strip base64 image data URIs before review: a text-only review model can't
-# analyze image bytes, and a single inlined image easily blows past the token
-# budget of the upstream review service.
-_BASE64_DATA_URI = re.compile(r"data:[\w/.+;-]+;base64,[A-Za-z0-9+/=]+")
 
 # Cap aligned to the upstream review service's max context. If text still
 # exceeds the cap after base64 stripping, keep equal head/tail halves so both
@@ -89,7 +83,7 @@ def _sanitize_for_review(text: str) -> tuple[str, dict[str, int]]:
     Returns (sanitized_text, stats) where stats carries base64_blocks_stripped
     and truncated_chars so callers can emit structured logs.
     """
-    sanitized, base64_blocks_stripped = _BASE64_DATA_URI.subn("[image]", text)
+    sanitized, base64_blocks_stripped = BASE64_DATA_URI.subn("[image]", text)
     truncated_chars = 0
     if len(sanitized) > _MAX_REVIEW_TEXT_LEN:
         # Reserve marker space so the result stays within the cap.
@@ -147,16 +141,22 @@ def _resolve_fail_open(review: dict) -> bool:
     return bool(value)
 
 
-def check_request(text: str) -> None:
+def check_request(text: str, *, context: RuleContext | None = None) -> None:
     text = str(text or "")
-    if not text.strip():
+    has_text = bool(text.strip())
+    if not has_text and context is None:
         return
     # Local sensitive-word match runs on the raw text (cheap, no network).
-    for word in config.sensitive_words:
-        if word in text:
-            raise HTTPException(status_code=400, detail={"error": "检测到敏感词，拒绝本次任务", "code": "content_filter"})
+    if has_text:
+        for word in config.sensitive_words:
+            if word in text:
+                raise HTTPException(status_code=400, detail={"error": "检测到敏感词，拒绝本次任务", "code": "content_filter"})
+    category = match_request_rule(text, context, config.content_rules)
+    if category:
+        logger.info({"event": "content_rule_blocked", "category": category})
+        raise HTTPException(status_code=400, detail={"error": "命中内容拦截规则，拒绝本次任务", "code": "content_filter"})
     review = config.ai_review
-    if not review.get("enabled"):
+    if not has_text or not review.get("enabled"):
         return
     base_url = str(review.get("base_url") or "").strip().rstrip("/")
     api_key = str(review.get("api_key") or "").strip()

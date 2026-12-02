@@ -87,7 +87,7 @@ class RequestLoggingTests(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
         for module in (ai, image_tasks):
-            for name, value in (("require_identity", lambda _: IDENTITY), ("check_request", lambda _: None)):
+            for name, value in (("require_identity", lambda _: IDENTITY), ("check_request", mock.Mock(return_value=None))):
                 patch = mock.patch.object(module, name, value)
                 patch.start()
                 self.addCleanup(patch.stop)

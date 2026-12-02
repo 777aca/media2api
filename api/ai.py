@@ -9,6 +9,7 @@ from api.image_inputs import json_image_sources, parse_image_edit_request, read_
 from api.request_logging import read_request_parameters
 from api.support import require_admin, require_identity, resolve_image_base_url
 from services.content_filter import check_request, request_shape, request_text
+from services.content_rules import RuleContext
 from services.editable_file_task_service import editable_file_task_service
 from services.log_service import LoggedCall
 from services.providers.registry import conversation_handler
@@ -21,6 +22,7 @@ from services.protocol import (
     openai_v1_response,
     openai_search,
 )
+from utils.helper import extract_chat_prompt, extract_response_prompt, is_image_chat_request
 
 
 class ImageGenerationRequest(BaseModel):
@@ -74,9 +76,12 @@ class EditableFileTaskRequest(BaseModel):
     client_task_id: str | None = None
 
 
-async def filter_or_log(call: LoggedCall, text: str) -> None:
+async def filter_or_log(call: LoggedCall, text: str, *, context: RuleContext | None = None) -> None:
     try:
-        await run_in_threadpool(check_request, text)
+        if context is None:
+            await run_in_threadpool(check_request, text)
+        else:
+            await run_in_threadpool(check_request, text, context=context)
     except HTTPException as exc:
         call.log("调用失败", status="failed", error=str(exc.detail))
         raise
@@ -196,7 +201,11 @@ def create_router() -> APIRouter:
             request_shape=request_shape(payload.get("messages")),
             idempotency_key=request.headers.get("Idempotency-Key", ""), request_params=await read_request_parameters(request),
         )
-        await filter_or_log(call, request_preview)
+        if is_image_chat_request(payload):
+            context: RuleContext = {"prompt": extract_chat_prompt(payload)}
+        else:
+            context = {"messages": payload.get("messages") or payload.get("prompt"), "tools": payload.get("tools")}
+        await filter_or_log(call, request_preview, context=context)
         payload["_identity"] = identity
         return await call.run(conversation_handler("chat", openai_v1_chat_complete.handle), payload)
 
@@ -215,7 +224,14 @@ def create_router() -> APIRouter:
             request_shape=request_shape(payload.get("input")),
             idempotency_key=request.headers.get("Idempotency-Key", ""), request_params=await read_request_parameters(request),
         )
-        await filter_or_log(call, request_preview)
+        if openai_v1_response.is_text_response_request(payload):
+            context: RuleContext = {
+                "messages": openai_v1_response.messages_from_input(payload.get("input"), payload.get("instructions")),
+                "tools": payload.get("tools"),
+            }
+        else:
+            context = {"prompt": extract_response_prompt(payload.get("input"))}
+        await filter_or_log(call, request_preview, context=context)
         payload["_identity"] = identity
         return await call.run(conversation_handler("responses", openai_v1_response.handle), payload)
 
@@ -233,7 +249,9 @@ def create_router() -> APIRouter:
         request_preview = request_text(payload.get("system"), payload.get("messages"), payload.get("tools"))
         call = LoggedCall(identity, "/v1/messages", model, "Messages", request_text=request_preview,
                           idempotency_key=request.headers.get("Idempotency-Key", ""), request_params=await read_request_parameters(request))
-        await filter_or_log(call, request_preview)
+        await filter_or_log(call, request_preview, context={
+            "system": payload.get("system"), "messages": payload.get("messages"), "tools": payload.get("tools"),
+        })
         payload["_identity"] = identity
         return await call.run(conversation_handler("messages", anthropic_v1_messages.handle), payload, sse="anthropic")
 

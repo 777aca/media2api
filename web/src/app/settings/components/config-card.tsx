@@ -33,6 +33,7 @@ export function ConfigCard({ section = "pool" }: { section?: keyof typeof sectio
   const setBaseUrl = useSettingsStore((state) => state.setBaseUrl);
   const setGlobalSystemPrompt = useSettingsStore((state) => state.setGlobalSystemPrompt);
   const setSensitiveWordsText = useSettingsStore((state) => state.setSensitiveWordsText);
+  const setContentRuleField = useSettingsStore((state) => state.setContentRuleField);
   const setAIReviewField = useSettingsStore((state) => state.setAIReviewField);
   const setImageStorageField = useSettingsStore((state) => state.setImageStorageField);
   const copyBackupR2ToImageStorage = useSettingsStore((state) => state.copyBackupR2ToImageStorage);
@@ -388,6 +389,48 @@ export function ConfigCard({ section = "pool" }: { section?: keyof typeof sectio
               className="min-h-28 rounded-xl border-stone-200 bg-white font-mono text-xs shadow-none"
             />
             <p className="text-xs text-stone-500">只要用户请求包含任意敏感词，就直接返回拒绝。</p>
+          </div>
+          <div className="space-y-4 rounded-xl border border-stone-200 bg-white px-4 py-3 md:col-span-2">
+            <h3 className="text-sm font-medium text-stone-700">内容拦截规则</h3>
+            <div className="grid gap-3 md:grid-cols-2">
+              <label className="flex items-center gap-3 text-sm text-stone-700">
+                <Checkbox
+                  checked={config?.content_rules?.hard_policy_enabled}
+                  onCheckedChange={(checked) => setContentRuleField("hard_policy_enabled", checked === true)}
+                />
+                启用内置内容规则
+              </label>
+              <label className="flex items-center gap-3 text-sm text-stone-700">
+                <Checkbox
+                  checked={config?.content_rules?.distill_enabled}
+                  onCheckedChange={(checked) => setContentRuleField("distill_enabled", checked === true)}
+                />
+                启用思维链提取与蒸馏规则
+              </label>
+            </div>
+            <p className="text-xs text-stone-500">规则命中时直接拒绝。自定义规则填写并保存后生效，先于 AI 审核执行。</p>
+            <div className="grid gap-4 md:grid-cols-2">
+              <div className="space-y-2">
+                <label htmlFor="settings-content-keywords" className="text-sm text-stone-700">自定义短语</label>
+                <Textarea
+                  id="settings-content-keywords"
+                  value={(config?.content_rules?.custom_keywords || []).join("\n")}
+                  onChange={(event) => setContentRuleField("custom_keywords", event.target.value.split("\n"))}
+                  placeholder="一行一个，忽略大小写"
+                  className="min-h-24 rounded-xl border-stone-200 bg-white font-mono text-xs shadow-none"
+                />
+              </div>
+              <div className="space-y-2">
+                <label htmlFor="settings-content-regexes" className="text-sm text-stone-700">自定义正则（RE2）</label>
+                <Textarea
+                  id="settings-content-regexes"
+                  value={(config?.content_rules?.custom_regexes || []).join("\n")}
+                  onChange={(event) => setContentRuleField("custom_regexes", event.target.value.split("\n"))}
+                  placeholder={"一行一个，例如 (?i)\\btest-block\\b"}
+                  className="min-h-24 rounded-xl border-stone-200 bg-white font-mono text-xs shadow-none"
+                />
+              </div>
+            </div>
           </div>
           <div className="space-y-4 rounded-xl border border-stone-200 bg-white px-4 py-3 md:col-span-2">
             <label className="flex items-center gap-3 text-sm text-stone-700">

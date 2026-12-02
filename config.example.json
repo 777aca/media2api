@@ -47,6 +47,12 @@
   },
   "base_url": "",
   "sensitive_words": [],
+  "content_rules": {
+    "hard_policy_enabled": false,
+    "distill_enabled": false,
+    "custom_keywords": [],
+    "custom_regexes": []
+  },
   "global_system_prompt": "",
   "ai_review": {
     "enabled": false,

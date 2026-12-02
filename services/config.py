@@ -7,6 +7,7 @@ import os
 import sys
 from pathlib import Path
 
+from services.content_rules import ContentRuleSettings, content_rule_settings
 from services.storage.base import StorageBackend
 from services.image_resolution import calibration_settings
 from services.quota_alert_settings import quota_alert_settings, public_quota_alert_settings
@@ -401,6 +402,8 @@ class ConfigStore:
         self.path = path
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         self.data = self._load()
+        if "content_rules" in self.data:
+            self.data["content_rules"] = content_rule_settings(self.data["content_rules"])
         self._storage_backend: StorageBackend | None = None
         if _is_invalid_auth_key(self.auth_key):
             raise ValueError(
@@ -521,6 +524,10 @@ class ConfigStore:
         return [word for item in words if (word := str(item or "").strip())] if isinstance(words, list) else []
 
     @property
+    def content_rules(self) -> ContentRuleSettings:
+        return self.data["content_rules"] if "content_rules" in self.data else content_rule_settings({})
+
+    @property
     def ai_review(self) -> dict[str, object]:
         value = self.data.get("ai_review")
         return value if isinstance(value, dict) else {}
@@ -578,6 +585,7 @@ class ConfigStore:
         data["auto_relogin_after_refresh"] = self.auto_relogin_after_refresh
         data["log_levels"] = self.log_levels
         data["sensitive_words"] = self.sensitive_words
+        data["content_rules"] = self.content_rules
         data["ai_review"] = self.ai_review
         data["global_system_prompt"] = self.global_system_prompt
         data["backup"] = self.get_backup_settings()
@@ -631,6 +639,11 @@ class ConfigStore:
         updates.pop("third_party_apps", None)
         if "quota_alerts" in updates:
             updates["quota_alerts"] = quota_alert_settings(updates["quota_alerts"], self.get_quota_alert_settings())
+        if "content_rules" in updates:
+            incoming_rules = updates["content_rules"]
+            if not isinstance(incoming_rules, dict):
+                raise ValueError("内容拦截规则设置必须为对象")
+            updates["content_rules"] = content_rule_settings({**self.content_rules, **incoming_rules})
         next_data.update(updates)
         for key in _REMOVED_IMAGE_SETTINGS:
             next_data.pop(key, None)

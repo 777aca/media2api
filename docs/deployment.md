@@ -30,6 +30,22 @@ git --version
 
 仓库提供不含实际账号或存储凭据的 `config.example.json` 模板，默认管理员密钥为 `media2api`。首次部署先复制为 `config.json`，实际部署时请自定义认证密钥或配置 `MEDIA2API_AUTH_KEY`。运行配置 `config.json` 被 Git 忽略；升级时保留已有配置，不要重复复制覆盖。以下命令使用 Bash 语法，Windows PowerShell 可用 `Copy-Item config.example.json config.json` 复制配置。
 
+## 内容拦截规则
+
+在「系统设置 → 高级设置 → 请求与日志」中配置，保存后对新请求生效。也可通过管理员接口 `GET /api/settings` 查看、`POST /api/settings` 更新以下字段。
+
+| 配置 | 匹配方式 |
+| --- | --- |
+| `sensitive_words` | 保留已有敏感词，按原文区分大小写，命中任一词即拒绝。 |
+| `content_rules.hard_policy_enabled` | 启用越狱、破解、露骨内容、钓鱼工具和已知上游拦截特征的内置规则。默认关闭。 |
+| `content_rules.distill_enabled` | 启用思维链提取、蒸馏及相关提示词标记的规则。默认关闭。 |
+| `content_rules.custom_keywords` | 自定义短语，忽略大小写，填写后生效。 |
+| `content_rules.custom_regexes` | 自定义 RE2 正则，例如 `(?i)\btest-block\b`。默认区分大小写，填写后生效。 |
+
+自定义项每行一条，每组最多 64 条，每条最多 1024 个字符。错误的正则会在保存时指出行号。RE2 支持普通匹配、分组和重复，反向引用与环视表达式会被拒绝。
+
+本地规则在 AI 审核和上游任务提交之前执行。命中时返回 HTTP 400，错误码为 `content_filter`。新规则会检查原文和有限展开的 Base64 文本，文本检查跳过图片数据。对话请求的自定义规则和蒸馏规则检查系统与用户消息，内置内容规则主要检查系统及最近两条用户消息。部分露骨内容规则也检查最近两条助手消息。内置规则会跳过闭合的 Markdown 围栏代码块。
+
 ## 方式一：普通 Docker 部署
 
 适合不需要 WARP / FlareSolverr 清障的场景。

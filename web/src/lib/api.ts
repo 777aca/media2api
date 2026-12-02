@@ -170,6 +170,13 @@ export type ImageCalibrationSettings = {
   fal_api_key?: string | null;
 };
 
+export type ContentRuleSettings = {
+  hard_policy_enabled: boolean;
+  distill_enabled: boolean;
+  custom_keywords: string[];
+  custom_regexes: string[];
+};
+
 export type SettingsConfig = {
   image_queue?: import("./generation-runtime").QueueSettings;
   image_calibration?: ImageCalibrationSettings;
@@ -177,6 +184,7 @@ export type SettingsConfig = {
   base_url?: string;
   global_system_prompt?: string;
   sensitive_words?: string[];
+  content_rules?: ContentRuleSettings;
   ai_review?: {
     enabled?: boolean;
     base_url?: string;

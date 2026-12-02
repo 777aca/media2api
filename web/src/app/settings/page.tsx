@@ -96,7 +96,7 @@ function SettingsPageContent() {
           <SettingsSection title="图片存储" description="配置图片访问地址及 R2 / S3 或 WebDAV 存储。">
             <ConfigCard section="storage" />
           </SettingsSection>
-          <SettingsSection title="请求与日志" description="日志级别、附加指令、敏感词与 AI 审核。">
+          <SettingsSection title="请求与日志" description="日志级别、附加指令、内容拦截与 AI 审核。">
             <ConfigCard section="requests" />
           </SettingsSection>
         </TabsContent>
