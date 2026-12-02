@@ -79,6 +79,7 @@ export type AccountTextImportPayload = AccountImportPayload | AccountCredentialI
 
 type AccountListResponse = {
   items: Account[];
+  image_generation_total?: unknown;
 };
 
 type ModelListResponse = {
@@ -355,7 +356,11 @@ export async function login(authKey: string) {
 }
 
 export async function fetchAccounts() {
-  return httpRequest<AccountListResponse>("/api/accounts");
+  const { items, image_generation_total: total } = await httpRequest<AccountListResponse>("/api/accounts");
+  return {
+    items,
+    imageGenerationTotal: typeof total === "number" && Number.isSafeInteger(total) && total >= 0 ? total : null,
+  };
 }
 
 export async function fetchModels() {

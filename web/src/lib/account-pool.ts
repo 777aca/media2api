@@ -66,13 +66,19 @@ export function formatAccountAge(createdAt: Date | null, now: number): string {
   return `${days} 天`;
 }
 
-export function imageQuotaDisplay(account: Pick<Account, "quota" | "limits_progress">) {
+const FREE_IMAGE_QUOTA = 25;
+
+export function imageQuotaDisplay(account: Pick<Account, "type" | "quota" | "limits_progress">) {
   const limits: unknown = account.limits_progress;
   const imageLimit = Array.isArray(limits) ? limits.find(limit => record(limit).feature_name === "image_gen") : undefined;
   const { remaining, total } = record(imageLimit);
   const capacity = quotaValue(total);
   const syncedRemaining = quotaValue(remaining);
   const count = Math.max(0, account.quota);
+  const tier = account.type?.trim().toLowerCase() || "free";
+  if (tier === "free" && (count > 0 || syncedRemaining !== null || capacity)) {
+    return { remaining: count, total: FREE_IMAGE_QUOTA };
+  }
   if (capacity && capacity >= count) {
     return { remaining: count, total: capacity };
   }

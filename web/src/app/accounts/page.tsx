@@ -19,6 +19,7 @@ import {
   CircleOff,
   Copy,
   Download,
+  ImageIcon,
   Link2,
   LoaderCircle,
   LogIn,
@@ -113,6 +114,7 @@ const metricCards = [
   { key: "abnormal", label: "异常账户", color: "text-rose-500", icon: CircleOff },
   { key: "disabled", label: "禁用账户", color: "text-stone-500", icon: Ban },
   { key: "quota", label: "ChatGPT / Codex 额度", color: "text-blue-500", icon: RefreshCw },
+  { key: "imageGenerationTotal", label: "生图总量", color: "text-violet-600 dark:text-violet-400", icon: ImageIcon },
 ] as const;
 
 function formatCompact(value: number) {
@@ -166,13 +168,10 @@ function displayAccountType(account: Account) {
   return account.type || "Free";
 }
 
-async function fetchImageActivity() {
-  return (await fetchAccounts()).items;
-}
-
 function AccountsPageContent() {
   const didLoadRef = useRef(false);
   const [accounts, setAccounts] = useState<Account[]>([]);
+  const [imageGenerationTotal, setImageGenerationTotal] = useState<number | null>(null);
   const grok = useGrokAccounts();
   const [importOpen, setImportOpen] = useState(false);
   const [selectedGrokIds, setSelectedGrokIds] = useState<string[]>([]);
@@ -258,6 +257,7 @@ function AccountsPageContent() {
     try {
       const data = await fetchAccounts();
       setAccounts(data.items);
+      setImageGenerationTotal(data.imageGenerationTotal);
       if (didLoadAccountsRef.current) {
         void modelCatalog.reload();
         void textModelCatalog.reload();
@@ -309,11 +309,12 @@ function AccountsPageContent() {
 
   const activityPaused = poolLoading || poolBusy || isUpdating || isRelogining || isClearingCooldown
     || refreshingTokens.size > 0 || importOpen || Boolean(editingAccount);
-  const applyImageActivity = useCallback((snapshot: Account[]) => {
+  const applyImageActivity = useCallback((snapshot: Awaited<ReturnType<typeof fetchAccounts>>) => {
     setAccounts(current => current === accounts
-      ? mergeImageAccountActivity(current, snapshot) : current);
+      ? mergeImageAccountActivity(current, snapshot.items) : current);
+    setImageGenerationTotal(snapshot.imageGenerationTotal);
   }, [accounts]);
-  useActivityPolling({ fetch: fetchImageActivity, apply: applyImageActivity, paused: activityPaused });
+  useActivityPolling({ fetch: fetchAccounts, apply: applyImageActivity, paused: activityPaused });
   useActivityPolling({ fetch: fetchGrokActivity, apply: grok.applyActivity, paused: activityPaused });
 
   const handleClearImageCooldown = async (accountId: string) => {
@@ -698,6 +699,7 @@ function AccountsPageContent() {
       try {
         const freshData = await fetchAccounts();
         applyAccountChanges(freshData.items);
+        setImageGenerationTotal(freshData.imageGenerationTotal);
         setSelectedIds((prev) => prev.filter((id) => freshData.items.some((item) => item.access_token === id)));
       } catch { /* 静默失败 */ }
 
@@ -826,7 +828,6 @@ function AccountsPageContent() {
     limited: rows.filter(row => row.kind === "grok" && row.status === "限流").length,
     abnormal: rows.filter(row => row.kind === "grok" && row.status === "异常").length,
     disabled: rows.filter(row => row.kind === "grok" && row.status === "禁用").length,
-    quota: 0,
   };
 
   return (
@@ -1033,17 +1034,21 @@ function AccountsPageContent() {
       </Dialog>
 
       <section className="space-y-3">
-        <div className="grid gap-3 md:grid-cols-3 xl:grid-cols-6">
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 2xl:grid-cols-7">
           {metricCards.map((item) => {
             const Icon = item.icon;
-            const baseValue = (refreshSummary ?? summary)[item.key];
-            const value = item.key === "quota" ? baseValue : Number(baseValue) + grokSummary[item.key];
+            const accountSummary = refreshSummary ?? summary;
+            const isImageTotal = item.key === "imageGenerationTotal";
+            const value = isImageTotal
+              ? imageGenerationTotal === null ? "—" : `${imageGenerationTotal.toLocaleString("zh-CN")} 张`
+              : item.key === "quota" ? accountSummary.quota : Number(accountSummary[item.key]) + grokSummary[item.key];
             return (
-              <Card key={item.key} className="rounded-2xl border-white/80 bg-white/90 shadow-sm">
+              <Card key={item.key} className="rounded-2xl border-white/80 bg-white/90 shadow-sm"
+                title={isImageTotal ? "生图队列累计成功交付的图片张数" : undefined}>
                 <CardContent className="p-4">
-                  <div className="mb-4 flex items-start justify-between">
+                  <div className="mb-4 flex items-start justify-between gap-2">
                     <span className="text-xs font-medium text-stone-400">{item.label}</span>
-                    <Icon className="size-4 text-stone-400" />
+                    <Icon className="size-4 shrink-0 text-stone-400" />
                   </div>
                   <div className={cn("text-[1.75rem] font-semibold tracking-tight", item.color)}>
                     <span className={typeof value === "number" ? "" : "text-[1.1rem]"}>

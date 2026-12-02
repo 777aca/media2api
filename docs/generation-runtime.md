@@ -111,7 +111,10 @@
 - `POST /api/image-tasks/{task_id}/cancel`：取消尚未提交的等待任务，释放预占。
 - `POST /api/image-tasks/{task_id}/resume-poll`：兼容旧客户端，返回自动恢复进度；不会绕过退避、次数或截止时间，已失败结束的任务返回 409。单次上游结果读取最多 120 秒，并受剩余恢复窗口限制。
 - `GET /api/image-quota`：只返回当前身份额度。
+- `GET /api/accounts` 在管理员账号列表响应中提供 `image_generation_total`。号池管理顶部的「生图总量」显示统一队列启用以来，各渠道累计成功交付的图片张数。失败、取消和未结算任务不计入，旧 JSON 历史也不补计。删除 API Key、上游账号或清理图片文件后，已结算的张数继续保留。
 - 管理员接口：`POST /api/runtime/tasks/{task_id}/end`、`POST /api/accounts/{account_id}/clear-image-cooldown`。
+
+号池管理的 Free 账号以 25 次为标准图片额度，使用当前已知剩余次数计算已用比例。未获取到额度数据时，已用比例显示为 `—`。
 
 运行统计页面及其 `GET /api/runtime/statistics` 和 `GET /api/runtime/tasks` 接口已移除。原数据库中的统计专用拒绝记录保留，但不再新增；任务记录、诊断事件和额度流水继续用于生图与故障恢复。
 

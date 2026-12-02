@@ -419,6 +419,31 @@ class GenerationAPITests(unittest.TestCase):
         self.assertEqual(self.runtime.store.quota(item["id"])["image_quota_used"], 1)
         self.assertEqual(len(self.runtime.store.rows("SELECT * FROM settlements WHERE owner=?", (item["id"],))), 1)
 
+    def test_account_list_reports_total_delivered_images_across_keys(self):
+        def image_total():
+            response = self.client.get("/api/accounts", headers=self.admin)
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()["image_generation_total"]
+
+        item, user = self.key(1)
+        self.assertEqual(self.client.get("/api/accounts", headers=user).status_code, 403)
+        self.assertEqual(image_total(), 0)
+
+        path = "/v1/images/generations"
+        for headers in (self.admin, user):
+            for _ in range(2):
+                response = self.client.post(path, headers={**headers, "Idempotency-Key": "synthetic"}, json={"prompt": "draw"})
+                self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(image_total(), 2)
+
+        def rejected(request, index, total, row):
+            raise GenerationRuntimeError("合成参数错误", "invalid_image_request", 400)
+
+        self.runtime.execute = rejected
+        self.assertEqual(self.client.post(path, headers=self.admin, json={"prompt": "draw"}).status_code, 400)
+        self.assertEqual(self.client.delete(f"/api/auth/users/{item['id']}", headers=self.admin).status_code, 200)
+        self.assertEqual(image_total(), 2)
+
     def test_disconnect_from_iterator_does_not_cancel_worker_or_double_charge(self):
         from services.generation_context import GenerationContext
         from services.protocol.conversation import ConversationRequest

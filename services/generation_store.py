@@ -103,6 +103,10 @@ class GenerationStore:
         with self.lock:
             return [dict(row) for row in self.db.execute(query, params).fetchall()]
 
+    def total_generated_images(self) -> int:
+        with self.lock:
+            return self.db.execute("SELECT COALESCE(SUM(used), 0) FROM key_usage").fetchone()[0]
+
     def quota(self, owner: str) -> dict:
         with self.lock:
             self.db.execute("INSERT OR IGNORE INTO key_usage(owner) VALUES (?)", (owner,))

@@ -27,6 +27,7 @@ from services.account_service import account_service
 from services.account_credentials import normalize_credentials
 from services.account_scheduling import MAX_PRIORITY, MAX_WEIGHT
 from services.cpa_service import cpa_config, cpa_import_service, list_remote_files
+from services.generation_runtime import get_generation_runtime
 from services.oauth_login_service import OAuthLoginError, oauth_login_service
 from services.sub2api_service import (
     list_remote_accounts as sub2api_list_remote_accounts,
@@ -208,9 +209,12 @@ def create_router() -> APIRouter:
         return {"items": auth_service.list_keys(role="user")}
 
     @router.get("/api/accounts")
-    async def get_accounts(authorization: str | None = Header(default=None)):
+    def get_accounts(authorization: str | None = Header(default=None)):
         require_admin(authorization)
-        return {"items": account_service.list_accounts()}
+        return {
+            "items": account_service.list_accounts(),
+            "image_generation_total": get_generation_runtime().store.total_generated_images(),
+        }
 
     @router.post("/api/accounts")
     async def create_accounts(body: AccountCreateRequest, authorization: str | None = Header(default=None)):

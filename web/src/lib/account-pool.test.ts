@@ -43,19 +43,32 @@ test("account age uses UTC or the supplied offset and counts only completed days
   }
 });
 
-test("image quota uses a real total or a labelled sync baseline when available", () => {
+test("Free image quota always uses 25 as the capacity when remaining quota is known", () => {
+  const imageLimit = { feature_name: "image_gen" };
+  assert.deepEqual(imageQuotaDisplay({ type: " free ", quota: 21, limits_progress: [{ ...imageLimit, remaining: 21 }] }),
+    { remaining: 21, total: 25 });
+  assert.deepEqual(imageQuotaDisplay({ type: "Free", quota: 24, limits_progress: [{ ...imageLimit, remaining: 24, total: 24 }] }),
+    { remaining: 24, total: 25 });
+  assert.deepEqual(imageQuotaDisplay({ type: "free", quota: 0, limits_progress: [{ ...imageLimit, remaining: 0 }] }),
+    { remaining: 0, total: 25 });
+  assert.deepEqual(imageQuotaDisplay({ type: "free", quota: 0 }), { remaining: null });
+  assert.deepEqual(imageQuotaDisplay({ type: "free", quota: 27 }), { remaining: 27, total: 25 });
+});
+
+test("paid image quota uses a real total or a labelled sync baseline when available", () => {
   const imageLimit = { feature_name: "image_gen", remaining: 16 };
-  assert.deepEqual(imageQuotaDisplay({ quota: 13, limits_progress: [{ ...imageLimit, total: 20 }] }),
+  const type = "Plus";
+  assert.deepEqual(imageQuotaDisplay({ type, quota: 13, limits_progress: [{ ...imageLimit, total: 20 }] }),
     { remaining: 13, total: 20 });
-  assert.deepEqual(imageQuotaDisplay({ quota: 13, limits_progress: [imageLimit] }),
+  assert.deepEqual(imageQuotaDisplay({ type, quota: 13, limits_progress: [imageLimit] }),
     { remaining: 13, total: 16, baselineLabel: "上次同步剩余额度" });
-  assert.deepEqual(imageQuotaDisplay({ quota: 0, limits_progress: [imageLimit] }),
+  assert.deepEqual(imageQuotaDisplay({ type, quota: 0, limits_progress: [imageLimit] }),
     { remaining: 0, total: 16, baselineLabel: "上次同步剩余额度" });
   for (const limits_progress of [undefined, [null], [{ ...imageLimit, remaining: "16" }]]) {
-    assert.deepEqual(imageQuotaDisplay({ quota: 0, limits_progress }), { remaining: null });
+    assert.deepEqual(imageQuotaDisplay({ type, quota: 0, limits_progress }), { remaining: null });
   }
-  assert.deepEqual(imageQuotaDisplay({ quota: 0, limits_progress: [{ ...imageLimit, remaining: 0 }] }), { remaining: 0 });
-  assert.deepEqual(imageQuotaDisplay({ quota: 17, limits_progress: [imageLimit] }), { remaining: 17 });
+  assert.deepEqual(imageQuotaDisplay({ type, quota: 0, limits_progress: [{ ...imageLimit, remaining: 0 }] }), { remaining: 0 });
+  assert.deepEqual(imageQuotaDisplay({ type, quota: 17, limits_progress: [imageLimit] }), { remaining: 17 });
 });
 
 test("image polling updates the quota baseline even when remaining quota stays the same", () => {
