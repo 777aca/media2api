@@ -2,7 +2,7 @@
 
 <p align="center">media2api 是一个面向自托管场景的多渠道媒体与对话 API 网关，聚合 ChatGPT / Codex 与 Grok Web 能力，对外提供 OpenAI 兼容的图片生成、图片编辑、文生视频、文本对话、联网搜索及可编辑 PPT / PSD 生成接口，并内置在线画图与创作工作台、多渠道号池调度管理、请求日志与 Docker 自托管部署能力。</p>
 
-当前版本：[0.1.24](./VERSION) · [GitHub 仓库](https://github.com/777aca/media2api) · [更新日志](./CHANGELOG.md)
+当前版本：[0.1.25](./VERSION) · [GitHub 仓库](https://github.com/777aca/media2api) · [更新日志](./CHANGELOG.md)
 
 > [!WARNING]
 > 免责声明：
@@ -136,6 +136,7 @@ environment:
 ### API 兼容能力
 
 - 兼容 `POST /v1/images/generations` 图片生成接口
+- GPT Image 2.6 Flare 和 Sunburst 支持 GIF 动图和 SVG 矢量图输出，详见 [图片输出格式](./docs/image-output-formats.md)。
 - 兼容 `POST /v1/images/edits` 图片编辑接口
 - 兼容文本、搜索和图片场景的 `POST /v1/chat/completions` 与 `POST /v1/responses`，以及 Anthropic Messages 的部分能力。
 - `GET /v1/models` 合并账号可用的文本模型目录与本地图片入口；图片工作台使用独立的图片目录。

@@ -1,5 +1,6 @@
 import { httpRequest } from "./request";
 import type { ImageTask } from "./api";
+import type { ImageOutputFormat } from "./image-output";
 
 export type QueueSettings = {
   global_concurrency: number;
@@ -77,9 +78,10 @@ export function parseTasks(value: unknown): ImageTask[] {
   return source.items;
 }
 
-export async function createImageTaskBatch(taskIds: string[], files: File[], prompt: string, model: string, size: string, quality: string) {
+export async function createImageTaskBatch(taskIds: string[], files: File[], prompt: string, model: string, size: string, quality: string, outputFormat?: ImageOutputFormat) {
   if (taskIds.length !== 1) throw new Error("每次请求仅支持生成 1 张图片，不支持批量生成");
-  const fields = { client_task_id: `batch:${taskIds[0]}`, client_task_ids: taskIds, prompt, model, size, quality };
+  const fields = { client_task_id: `batch:${taskIds[0]}`, client_task_ids: taskIds, prompt, model, size, quality,
+    ...(outputFormat && outputFormat !== "png" ? { output_format: outputFormat } : {}) };
   let body: FormData | typeof fields = fields;
   if (files.length) {
     const form = new FormData();

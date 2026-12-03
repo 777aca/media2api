@@ -4,15 +4,16 @@ from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
-from api.image_inputs import parse_image_edit_request, read_image_sources
+from api.image_inputs import ImageOutputRequest, parse_image_edit_request, read_image_sources
 from api.request_logging import read_request_parameters
 from api.support import require_identity, resolve_image_base_url
 from services.content_filter import check_request
+from services.image_output import OUTPUT_FIELDS
 from services.image_task_service import image_task_service
 from services.log_service import LoggedCall
 
 
-class ImageGenerationTaskRequest(BaseModel):
+class ImageGenerationTaskRequest(ImageOutputRequest):
     client_task_id: str = Field(..., min_length=1, max_length=256)
     client_task_ids: list[str] = Field(default_factory=list, max_length=16)
     prompt: str = Field(..., min_length=1)
@@ -72,6 +73,7 @@ def create_router() -> APIRouter:
                 size=body.size,
                 quality=body.quality,
                 base_url=resolve_image_base_url(request),
+                **body.model_dump(include=set(OUTPUT_FIELDS), exclude_none=True),
             )
         except ValueError as exc:
             call.log("调用失败", status="failed", error=str(exc))
@@ -112,6 +114,7 @@ def create_router() -> APIRouter:
                 base_url=resolve_image_base_url(request),
                 images=images,
                 masks=masks,
+                **{key: payload[key] for key in (*OUTPUT_FIELDS, "stream") if payload.get(key) is not None},
             )
         except ValueError as exc:
             call.log("调用失败", status="failed", error=str(exc))

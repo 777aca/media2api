@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Iterator
 
+from services.image_output import parse_output_options
 from services.protocol.conversation import (
     ConversationRequest,
     collect_image_outputs,
@@ -32,6 +33,7 @@ def handle(body: dict[str, Any]) -> dict[str, Any] | Iterator[dict[str, Any]]:
         base_url=base_url,
         message_as_error=True,
         progress_callback=progress_callback,
+        **parse_output_options(body),
     ))
     if body.get("stream"):
         return stream_image_chunks(outputs)

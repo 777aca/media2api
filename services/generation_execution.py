@@ -10,8 +10,7 @@ from services.generation_errors import RetryImage, classify_image_error
 
 
 def execute_image(request, index: int, total: int, row: dict):
-    from services.protocol.conversation import account_service, OpenAIBackendAPI, ImageOutput, ImageGenerationError, format_image_result, stream_image_outputs, stream_codex_image_outputs, _web_image_25_error
-    from utils.helper import is_codex_image_model
+    from services.protocol.conversation import account_service, OpenAIBackendAPI, ImageOutput, ImageGenerationError, format_image_result, prompt_with_global_system, stream_image_outputs, stream_codex_image_outputs, _web_image_25_error
     from utils.log import logger
     account_service = row.get("_account_pool") or account_service
 
@@ -20,7 +19,7 @@ def execute_image(request, index: int, total: int, row: dict):
     if current is None:
         current = ExecutionCheckpoint(persist=lambda **kw: None, raw_writer=lambda items: None)
         context_token = execution_checkpoint.set(current)
-    channel = "codex" if is_codex_image_model(request.model) else "web"
+    channel = request.image_channel()
     attempted = set(json.loads(row.get("attempted_accounts") or "[]"))
     managed = bool(row.get("_account_token"))
     recovering = row.get("recovery") == "recovering_result"
@@ -30,7 +29,8 @@ def execute_image(request, index: int, total: int, row: dict):
     try:
         if "raw_images" in row:
             data = format_image_result(row["raw_images"], request.prompt, request.response_format, request.base_url,
-                                       requested_size=request.size, progress_callback=request.progress_callback, max_images=1)["data"]
+                                       requested_size=request.size, progress_callback=request.progress_callback, max_images=1,
+                                       output_format=request.output_format)["data"]
             return [ImageOutput(kind="result", model=request.model, index=index, total=total, data=data, conversation_id=row.get("conversation_id") or "")]
         while recovering or len(attempted) < 3:
             try:
@@ -70,6 +70,17 @@ def execute_image(request, index: int, total: int, row: dict):
                             if not data:
                                 raise ImageGenerationError("原任务尚无可读取图片", code="upstream_image_timeout")
                             outputs = [ImageOutput(kind="result", model=request.model, index=index, total=total, data=data, conversation_id=conversation_id)]
+                        elif request.output_format:
+                            from services.codex_image_service import generate_codex_image
+                            items = generate_codex_image(
+                                backend, model=request.model.strip().lower(), prompt=prompt_with_global_system(request.prompt),
+                                images=request.images, size=request.size, quality=request.quality,
+                                output_format=request.output_format, frame_count=request.frame_count,
+                                frame_duration_ms=request.frame_duration_ms,
+                            )
+                            data = format_image_result(items, request.prompt, request.response_format, request.base_url,
+                                                       max_images=1, output_format=request.output_format)["data"]
+                            outputs = [ImageOutput(kind="result", model=request.model, index=index, total=total, data=data)]
                         else:
                             stream_fn = stream_codex_image_outputs if channel == "codex" else stream_image_outputs
                             outputs = list(stream_fn(backend, request, index, total))

@@ -1,4 +1,5 @@
 import type { ImageProcessingMetadata } from "./image-resolution";
+import type { ImageOutputFormat } from "./image-output";
 import { parseModelCatalogResponse, type Model } from "@/lib/model-catalog";
 
 export { parseModelCatalogResponse } from "@/lib/model-catalog";
@@ -297,9 +298,16 @@ export type SystemLog = {
   [key: string]: unknown;
 };
 
+type ImageResponseItem = ImageProcessingMetadata & {
+  b64_json?: string;
+  url?: string;
+  revised_prompt?: string;
+  output_format?: ImageOutputFormat;
+};
+
 export type ImageResponse = {
   created: number;
-  data: Array<ImageProcessingMetadata & { b64_json?: string; url?: string; revised_prompt?: string }>;
+  data: ImageResponseItem[];
 };
 
 export type ImageTask = {
@@ -323,7 +331,7 @@ export type ImageTask = {
   created_at: string;
   updated_at: string;
   conversation_id?: string;
-  data?: Array<ImageProcessingMetadata & { b64_json?: string; url?: string; revised_prompt?: string }>;
+  data?: ImageResponseItem[];
   error?: string;
   progress?: string;
   elapsed_secs?: number;

@@ -150,18 +150,20 @@ class GenerationRuntime:
         os.replace(temporary, target)
 
     def submit(self, request, context: GenerationContext) -> str:
-        from utils.helper import is_codex_image_model
+        from services.image_output import OUTPUT_FIELDS
         self.start()
         owner = str(context.identity.get("id") or "")
         identity = self.identity_resolver(owner)
         if not identity or not identity.get("enabled", True):
             raise GenerationRuntimeError("API Key 已禁用或删除", "image_key_disabled", 403)
         payload = {field.name: getattr(request, field.name) for field in fields(request) if field.name not in {"progress_callback", "generation_context"}}
+        for key in OUTPUT_FIELDS:
+            if payload.get(key) is None:
+                payload.pop(key, None)
         if type(request.n) is not int or not 1 <= request.n <= 16:
             raise GenerationRuntimeError("n 必须是 1 至 16 的整数", "invalid_image_count", 400)
         # URLs used only for output rendering must not break idempotency on reconnect.
-        fingerprint = hashlib.sha256(dump({k: v for k, v in payload.items() if k != "base_url"}).encode()).hexdigest()
-        channel = "codex" if is_codex_image_model(request.model) else "web"
+        channel = request.image_channel()
         from services.providers.grok_catalog import is_grok
         if is_grok(request.model):
             channel = "grok_web"

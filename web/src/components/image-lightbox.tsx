@@ -5,12 +5,14 @@ import * as DialogPrimitive from "@radix-ui/react-dialog";
 import { ChevronLeft, ChevronRight, Download, X } from "lucide-react";
 
 import { cn } from "@/lib/utils";
+import { imageFormatFromSource, type ImageOutputFormat } from "@/lib/image-output";
 
 type LightboxImage = {
   id: string;
   src: string;
   sizeLabel?: string;
   dimensions?: string;
+  outputFormat?: ImageOutputFormat;
 };
 
 type ImageLightboxProps = {
@@ -182,12 +184,23 @@ export function ImageLightbox({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [open, goPrev, goNext]);
 
-  const handleDownload = useCallback(() => {
+  const handleDownload = useCallback(async () => {
     if (!current) return;
+    const format = current.outputFormat || imageFormatFromSource(current.src);
+    let downloadUrl = current.src;
+    if (format !== "png" && !current.src.startsWith("blob:")) {
+      try {
+        const response = await fetch(current.src);
+        if (response.ok) downloadUrl = URL.createObjectURL(await response.blob());
+      } catch {
+        // The original URL may still work when a remote store disables CORS.
+      }
+    }
     const link = document.createElement("a");
-    link.href = current.src;
-    link.download = `image-${current.id}.png`;
+    link.href = downloadUrl;
+    link.download = `image-${current.id}.${format}`;
     link.click();
+    if (downloadUrl !== current.src) URL.revokeObjectURL(downloadUrl);
   }, [current]);
 
   const toggleZoom = useCallback(() => {

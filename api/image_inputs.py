@@ -12,8 +12,10 @@ from urllib.parse import unquote, unquote_to_bytes, urlparse
 from curl_cffi import requests
 from fastapi import HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
+from pydantic import BaseModel, Field
 from starlette.datastructures import UploadFile
 
+from services.image_output import OUTPUT_FIELDS
 from services.proxy_service import proxy_settings
 from utils.helper import parse_image_count
 
@@ -23,6 +25,12 @@ ImageSource = str | UploadFile | ImageInput
 MAX_IMAGE_REFERENCE_BYTES = 50 * 1024 * 1024
 IMAGE_REFERENCE_FIELDS = {"image", "image[]", "images", "images[]", "image_url", "image_url[]"}
 MASK_REFERENCE_FIELDS = {"mask", "mask[]"}
+
+
+class ImageOutputRequest(BaseModel):
+    output_format: str | None = None
+    frame_count: int | None = Field(default=None, strict=True)
+    frame_duration_ms: int | None = Field(default=None, strict=True)
 
 
 def _clean(value: object, default: str = "") -> str:
@@ -69,6 +77,7 @@ def _payload_from_fields(fields: dict[str, Any]) -> dict[str, Any]:
         "response_format": _clean(fields.get("response_format"), "b64_json"),
         "stream": _parse_bool(fields.get("stream")),
     }
+    payload.update({key: fields[key] for key in OUTPUT_FIELDS if fields.get(key) is not None})
     if "client_task_id" in fields:
         payload["client_task_id"] = _clean(fields.get("client_task_id"))
     if "client_task_ids" in fields:
@@ -190,10 +199,13 @@ async def parse_image_edit_request(request: Request) -> tuple[dict[str, Any], li
 
     form = await request.form()
     fields: dict[str, Any] = {}
-    for key in ("client_task_ids", "client_task_id", "prompt", "model", "n", "size", "quality", "response_format", "stream"):
+    for key in ("client_task_ids", "client_task_id", "prompt", "model", "n", "size", "quality", "response_format", "stream", *OUTPUT_FIELDS):
         value = form.get(key)
         if isinstance(value, str):
-            fields[key] = value
+            if key in OUTPUT_FIELDS[1:] and value.isascii() and value.isdecimal() and len(value) <= 4:
+                fields[key] = int(value)
+            else:
+                fields[key] = value
     sources: list[ImageSource] = []
     mask_sources: list[ImageSource] = []
     for key, value in form.multi_items():

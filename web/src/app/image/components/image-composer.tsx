@@ -11,6 +11,7 @@ import type { ImageModel } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { IMAGE_SIZE_PRESETS, imageSizeError, isExperimentalSize } from "@/lib/image-resolution";
 import { getImageQualityOptions } from "@/lib/image-quality";
+import { supportsImageOutputFormats, type ImageOutputFormat } from "@/lib/image-output";
 
 type ImageComposerProps = {
   prompt: string;
@@ -19,6 +20,7 @@ type ImageComposerProps = {
   imageWidth: string;
   imageHeight: string;
   imageQuality: string;
+  outputFormat: ImageOutputFormat;
   imageModel: ImageModel;
   imageModels: ImageModel[];
   availableQuota: string;
@@ -32,6 +34,7 @@ type ImageComposerProps = {
   onImageWidthChange: (value: string) => void;
   onImageHeightChange: (value: string) => void;
   onImageQualityChange: (value: string) => void;
+  onOutputFormatChange: (value: ImageOutputFormat) => void;
   onImageModelChange: (value: ImageModel) => void;
   onSubmit: () => void | Promise<void>;
   onPickReferenceImage: () => void;
@@ -68,6 +71,7 @@ export function ImageComposer({
   imageWidth,
   imageHeight,
   imageQuality,
+  outputFormat,
   imageModel,
   imageModels,
   availableQuota,
@@ -81,6 +85,7 @@ export function ImageComposer({
   onImageWidthChange,
   onImageHeightChange,
   onImageQualityChange,
+  onOutputFormatChange,
   onImageModelChange,
   onSubmit,
   onPickReferenceImage,
@@ -102,12 +107,12 @@ export function ImageComposer({
     () => imageModels.map((model) => ({ value: model, label: model })),
     [imageModels],
   );
-  const sizeError = imageRatio === "auto" ? null : imageSizeError(`${imageWidth}x${imageHeight}`);
-  const experimental = imageRatio !== "auto" && isExperimentalSize(imageWidth, imageHeight);
+  const sizeError = imageRatio === "auto" ? null : imageSizeError(`${imageWidth}x${imageHeight}`, outputFormat);
+  const experimental = outputFormat !== "gif" && imageRatio !== "auto" && isExperimentalSize(imageWidth, imageHeight);
   const qualityOptions = getImageQualityOptions(imageModel);
   const qualityLabel = qualityOptions.find((option) => option.value === imageQuality)?.label || "自动";
   const ratioLabel = imageRatio === "auto" ? "自动" : imageRatio === "custom" ? `${imageWidth}×${imageHeight}` : `${imageRatio}(${imageTier.toUpperCase()})`;
-  const imageSizeLabel = `${qualityLabel} · ${ratioLabel} · 1 张`;
+  const imageSizeLabel = `${qualityLabel} · ${ratioLabel} · ${outputFormat === "png" ? "1 张" : outputFormat.toUpperCase()}`;
   const selectedModelLabel = modelOptions.find((option) => option.value === imageModel)?.label || imageModel;
 
   useEffect(() => {
@@ -374,6 +379,27 @@ export function ImageComposer({
                             </SelectContent>
                           </Select>
                         </div>
+                        {supportsImageOutputFormats(imageModel) && (
+                          <fieldset className="mb-3">
+                            <legend className="mb-2 text-sm font-medium text-stone-900">输出格式</legend>
+                            <div className="grid grid-cols-3 gap-2">
+                              {(["png", "gif", "svg"] as const).map((format) => (
+                                <Button
+                                  key={format}
+                                  type="button"
+                                  variant="outline"
+                                  aria-pressed={outputFormat === format}
+                                  disabled={format === "svg" && referenceImages.length > 0}
+                                  className={cn("rounded-full", outputFormat === format && "border-stone-950")}
+                                  onClick={() => onOutputFormatChange(format)}
+                                >
+                                  {format.toUpperCase()}
+                                </Button>
+                              ))}
+                            </div>
+                            {referenceImages.length > 0 && <p className="mt-1.5 text-xs text-stone-500">SVG 仅支持文生图。</p>}
+                          </fieldset>
+                        )}
                         <div className="mb-3">
                           <div className="mb-2 text-sm font-medium text-stone-900">质量</div>
                           <div className={cn("grid gap-2", qualityOptions.length > 4 ? "grid-cols-3" : "grid-cols-4")}>

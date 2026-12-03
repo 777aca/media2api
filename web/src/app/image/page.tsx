@@ -47,6 +47,7 @@ import {
 } from "@/store/image-conversations";
 
 import { IMAGE_SIZE_PRESETS, imageSizeError, parseImageProcessing } from "@/lib/image-resolution";
+import { parseImageOutputFormat, supportsImageOutputFormats, type ImageOutputFormat } from "@/lib/image-output";
 import { normalizeImageQuality } from "@/lib/image-quality";
 import { isAutomaticImageRecovery, imageRecoveryMessage } from "@/lib/image-recovery";
 
@@ -223,6 +224,7 @@ function taskDataToStoredImage(image: StoredImage, task: ImageTask): StoredImage
       b64_json: first.b64_json,
       url: first.url,
       revised_prompt: first.revised_prompt,
+      outputFormat: parseImageOutputFormat(first.output_format),
       ...parseImageProcessing(first),
       error: undefined,
       resultUncertain: false,
@@ -484,6 +486,9 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [referenceImageFiles, setReferenceImageFiles] = useState<File[]>([]);
   const [referenceImages, setReferenceImages] = useState<StoredReferenceImage[]>([]);
+  const [preferredFormat, setPreferredFormat] = useState<ImageOutputFormat>("png");
+  const outputFormat = supportsImageOutputFormats(imageModel) && !(preferredFormat === "svg" && referenceImages.length)
+    ? preferredFormat : "png";
   const [conversations, setConversations] = useState<ImageConversation[]>([]);
   const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null);
   const [isLoadingHistory, setIsLoadingHistory] = useState(true);
@@ -1160,6 +1165,7 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
     setImageWidth(parsedSize.width);
     setImageHeight(parsedSize.height);
     setImageQuality(normalizeImageQuality(turn.model, turn.quality));
+    setPreferredFormat(turn.outputFormat || "png");
     setImageModel(turn.model);
     setReferenceImages(turn.referenceImages);
     setReferenceImageFiles(
@@ -1251,7 +1257,8 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
         const existing = await fetchImageTasks(taskIds);
         await applyTasks(existing.items);
         if (existing.missing_ids.length) {
-          const submitted = await createImageTaskBatch(existing.missing_ids, referenceFiles, activeTurn.prompt, activeTurn.model, activeTurn.size, activeTurn.quality);
+          const submitted = await createImageTaskBatch(existing.missing_ids, referenceFiles, activeTurn.prompt, activeTurn.model,
+            activeTurn.size, activeTurn.quality, activeTurn.outputFormat);
           await applyTasks(submitted);
         }
 
@@ -1352,6 +1359,7 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
         ratio: sourceTurn.ratio,
         tier: sourceTurn.tier,
         quality: sourceTurn.quality,
+        outputFormat: sourceTurn.outputFormat,
         images: createLoadingImages(nextTurnId, count),
         createdAt: now,
         status: "queued",
@@ -1473,7 +1481,7 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
     const conversationId = targetConversation?.id ?? createId();
     const turnId = createId();
     const imageSize = imageRatio === "auto" ? "auto" : `${imageWidth}x${imageHeight}`;
-    const sizeError = imageSizeError(imageSize);
+    const sizeError = imageSizeError(imageSize, outputFormat);
     if (sizeError) { toast.error(sizeError); return; }
     const draftTurn: ImageTurn = {
       id: turnId,
@@ -1486,6 +1494,7 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
       ratio: imageRatio,
       tier: imageTier,
       quality: qualityForModel,
+      outputFormat,
       images: createLoadingImages(turnId, 1),
       createdAt: now,
       status: "queued",
@@ -1642,6 +1651,7 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
             imageWidth={imageWidth}
             imageHeight={imageHeight}
             imageQuality={qualityForModel}
+            outputFormat={outputFormat}
             imageModel={imageModel}
             imageModels={imageModels}
             availableQuota={availableQuota}
@@ -1655,6 +1665,13 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
             onImageWidthChange={setImageWidth}
             onImageHeightChange={setImageHeight}
             onImageQualityChange={setImageQuality}
+            onOutputFormatChange={(format) => {
+              setPreferredFormat(format);
+              if (format === "gif" && outputFormat !== "gif") {
+                setImageRatio("auto");
+                setImageTier("auto");
+              }
+            }}
             onImageModelChange={(model) => {
               setImageModel(model);
               setImageQuality((quality) => normalizeImageQuality(model, quality));

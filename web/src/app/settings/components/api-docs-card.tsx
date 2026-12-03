@@ -104,9 +104,12 @@ const docs: ApiDoc[] = [
     input: [
       ["prompt", "string", "图片生成提示词。"],
       ["model", "string", "默认 gpt-image-2；网页图片型号支持 gpt-image-2.5-flare、gpt-image-2.5-sunburst、gpt-image-2.6-flare、gpt-image-2.6-sunburst。"],
-      ["n", "number", "可选，生成数量，当前限制 1-4。"],
+      ["n", "number", "可选，每次生成 1 个文件。"],
       ["size", "string", "可选，图片尺寸。"],
       ["quality", "string", "可选，默认 auto。"],
+      ["output_format", "string", "可选，默认 png。2.6 Flare 和 Sunburst 可指定 gif 或 svg，需关闭 stream。"],
+      ["frame_count", "number", "仅用于 GIF，2–16 帧。"],
+      ["frame_duration_ms", "number", "仅用于 GIF，每帧 20–2000 毫秒。"],
       ["response_format", "string", "可选，默认 b64_json。"],
     ],
     output: [
@@ -128,9 +131,12 @@ const docs: ApiDoc[] = [
       ["image", "file | file[] | URL", "参考图，支持 multipart 上传，也支持 JSON 图片链接。"],
       ["prompt", "string", "编辑提示词。"],
       ["model", "string", "默认 gpt-image-2；网页图片型号支持 gpt-image-2.5-flare、gpt-image-2.5-sunburst、gpt-image-2.6-flare、gpt-image-2.6-sunburst。"],
-      ["n", "number", "可选，生成数量，当前限制 1-4。"],
+      ["n", "number", "可选，每次生成 1 个文件。"],
       ["size", "string", "可选，图片尺寸。"],
       ["quality", "string", "可选，默认 auto。"],
+      ["output_format", "string", "可选，默认 png。2.6 Flare 和 Sunburst 可输出 gif，请关闭 stream 并省略 mask。"],
+      ["frame_count", "number", "仅用于 GIF，2–16 帧。"],
+      ["frame_duration_ms", "number", "仅用于 GIF，每帧 20–2000 毫秒。"],
     ],
     output: [
       ["data", "array", "编辑后的图片结果列表。"],

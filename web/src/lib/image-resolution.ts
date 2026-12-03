@@ -16,12 +16,16 @@ export const IMAGE_SIZE_PRESETS = [
   { ratio: "auto", tier: "auto", width: "1024", height: "1024", label: "自动" },
 ];
 
-export function imageSizeError(value: string): string | null {
+export function imageSizeError(value: string, outputFormat?: string): string | null {
   if (value === "auto") return null;
   const match = /^(\d{1,4})x(\d{1,4})$/.exec(value);
   if (!match) return "尺寸必须是 auto 或 WIDTHxHEIGHT";
   const width = Number(match[1]);
   const height = Number(match[2]);
+  if (outputFormat === "gif") {
+    return Math.min(width, height) > 0 && width % 16 === 0 && height % 16 === 0
+      ? null : "GIF 帧的宽高须为 16 的正整数倍";
+  }
   if (Math.min(width, height) <= 0 || Math.max(width, height) > 3840 || width % 16 || height % 16) {
     return "宽高须为 16 的正整数倍，且不超过 3840 像素";
   }

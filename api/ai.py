@@ -5,7 +5,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from api.image_inputs import json_image_sources, parse_image_edit_request, read_image_sources
+from api.image_inputs import ImageOutputRequest, json_image_sources, parse_image_edit_request, read_image_sources
 from api.request_logging import read_request_parameters
 from api.support import require_admin, require_identity, resolve_image_base_url
 from services.content_filter import check_request, request_shape, request_text
@@ -25,7 +25,7 @@ from services.protocol import (
 from utils.helper import extract_chat_prompt, extract_response_prompt, is_image_chat_request
 
 
-class ImageGenerationRequest(BaseModel):
+class ImageGenerationRequest(ImageOutputRequest):
     prompt: str = Field(..., min_length=1)
     model: str = "gpt-image-2"
     n: int = Field(default=1, strict=True, json_schema_extra={"minimum": 1, "maximum": 1})

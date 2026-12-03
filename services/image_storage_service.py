@@ -16,11 +16,14 @@ from fastapi import HTTPException
 from PIL import Image
 
 from services.config import DATA_DIR, ConfigStore, config
+from services.image_output import NATIVE_OUTPUT_FORMATS
 from utils.log import logger
 
 IMAGE_INDEX_FILE = DATA_DIR / "image_index.json"
 IMAGE_INDEX_LOCK = Lock()
-IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+IMAGE_CONTENT_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
+                       **{f".{key}": value for key, value in NATIVE_OUTPUT_FORMATS.items()}}
+IMAGE_EXTENSIONS = set(IMAGE_CONTENT_TYPES)
 IMAGE_TIMEZONE = timezone(timedelta(hours=8))
 
 
@@ -34,6 +37,10 @@ class StoredImage:
     url: str
     storage: str
     size: int
+
+
+def image_content_type(path: str) -> str:
+    return IMAGE_CONTENT_TYPES.get(Path(path).suffix.lower(), "image/png")
 
 
 def _clean(value: object) -> str:
@@ -165,10 +172,10 @@ class WebDAVClient:
             if response.status_code >= 400:
                 raise ImageStorageError(f"WebDAV MKCOL failed: HTTP {response.status_code}")
 
-    def put(self, rel: str, payload: bytes, content_type: str = "image/png") -> str:
+    def put(self, rel: str, payload: bytes, content_type: str | None = None) -> str:
         self.ensure_dirs(rel)
         url = self.remote_url(rel)
-        self._request("PUT", url, data=payload, headers={"Content-Type": content_type})
+        self._request("PUT", url, data=payload, headers={"Content-Type": content_type or image_content_type(rel)})
         return url
 
     def get(self, rel: str) -> bytes:
@@ -316,8 +323,8 @@ class S3ImageClient:
             url += f"?{encoded_query}"
         return self.session.request(method.upper(), url, headers=headers, data=body, timeout=timeout)
 
-    def put(self, rel: str, payload: bytes, content_type: str = "image/png") -> str:
-        response = self._request("PUT", rel, body=payload, extra_headers={"Content-Type": content_type})
+    def put(self, rel: str, payload: bytes, content_type: str | None = None) -> str:
+        response = self._request("PUT", rel, body=payload, extra_headers={"Content-Type": content_type or image_content_type(rel)})
         if response.status_code >= 400:
             raise ImageStorageError(f"R2/S3 PUT failed: HTTP {response.status_code}")
         return self.remote_url(rel)
@@ -417,15 +424,17 @@ class ImageStorageService:
             return f"{public_base_url}/{safe_rel}"
         return f"{(base_url or config.base_url).rstrip('/')}/images/{safe_rel}"
 
-    def make_relative_path(self, image_data: bytes) -> str:
+    def make_relative_path(self, image_data: bytes, *, output_format: str = "png") -> str:
+        if output_format != "png" and output_format not in NATIVE_OUTPUT_FORMATS:
+            raise ValueError("unsupported image storage format")
         file_hash = hashlib.md5(image_data).hexdigest()
-        filename = f"{int(time.time())}_{file_hash}.png"
+        filename = f"{int(time.time())}_{file_hash}.{output_format}"
         relative_dir = Path(time.strftime("%Y"), time.strftime("%m"), time.strftime("%d"))
         return f"{relative_dir.as_posix()}/{filename}"
 
-    def save(self, image_data: bytes, base_url: str | None = None) -> StoredImage:
+    def save(self, image_data: bytes, base_url: str | None = None, *, output_format: str = "png") -> StoredImage:
         self.cleanup_expired_images()
-        rel = self.make_relative_path(image_data)
+        rel = self.make_relative_path(image_data, output_format=output_format)
         mode = self.mode()
         if mode not in {"local", "webdav", "s3", "both"}:
             mode = "local"

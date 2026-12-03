@@ -6,6 +6,7 @@ import { Clock3, Download, EyeOff, LoaderCircle, RotateCcw, Sparkles, Trash2 } f
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { imageProcessingLabel } from "@/lib/image-resolution";
+import { imageFormatFromSource, imageOutputMime, type ImageOutputFormat } from "@/lib/image-output";
 import type { ImageConversation, ImageTurnStatus, StoredImage, StoredReferenceImage } from "@/store/image-conversations";
 
 export type ImageLightboxItem = {
@@ -13,6 +14,7 @@ export type ImageLightboxItem = {
   src: string;
   sizeLabel?: string;
   dimensions?: string;
+  outputFormat?: ImageOutputFormat;
 };
 
 type ImageResultsProps = {
@@ -32,6 +34,10 @@ type ImageResultsProps = {
 // Blob URL 缓存：避免 base64 超长字符串在 DOM 中，改用短小的 blob: URL
 const b64BlobUrlCache = new Map<string, string>();
 
+function resultFormat(image: StoredImage): ImageOutputFormat {
+  return image.outputFormat || imageFormatFromSource(image.url);
+}
+
 function getStoredImageSrc(image: StoredImage) {
   if (image.b64_json) {
     let url = b64BlobUrlCache.get(image.b64_json);
@@ -39,7 +45,7 @@ function getStoredImageSrc(image: StoredImage) {
       const binary = atob(image.b64_json);
       const bytes = new Uint8Array(binary.length);
       for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-      const blob = new Blob([bytes], { type: "image/png" });
+      const blob = new Blob([bytes], { type: imageOutputMime[resultFormat(image)] });
       url = URL.createObjectURL(blob);
       b64BlobUrlCache.set(image.b64_json, url);
     }
@@ -55,7 +61,7 @@ async function downloadStoredImage(image: StoredImage, index: number) {
       const binary = atob(image.b64_json);
       const bytes = new Uint8Array(binary.length);
       for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-      blob = new Blob([bytes], { type: "image/png" });
+      blob = new Blob([bytes], { type: imageOutputMime[resultFormat(image)] });
     } else if (image.url) {
       // 确保 URL 是绝对路径
       const url = image.url.startsWith("http") ? image.url : `${window.location.origin}${image.url}`;
@@ -71,14 +77,14 @@ async function downloadStoredImage(image: StoredImage, index: number) {
     console.error("Failed to download image:", err);
     // 如果 fetch 失败，尝试直接在新窗口打开
     if (image.url) {
-      window.open(image.url, "_blank");
+      window.open(image.url, "_blank", "noopener");
     }
     return;
   }
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = `image-${index + 1}.png`;
+  a.download = `image-${index + 1}.${resultFormat(image)}`;
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
@@ -151,6 +157,7 @@ export function ImageResults({
                 {
                   id: image.id,
                   src,
+                  outputFormat: resultFormat(image),
                   sizeLabel: image.b64_json ? formatBase64ImageSize(image.b64_json) : undefined,
                   dimensions: [image.actual_size || imageDimensions[image.id], imageProcessingLabel(image)].filter(Boolean).join(" · "),
                 },
@@ -275,7 +282,7 @@ export function ImageResults({
                                 </span>}
                               </div>
                               <div className="flex items-center gap-1.5">
-                                <Button
+                                {resultFormat(image) === "png" && <Button
                                   variant="outline"
                                   size="sm"
                                   className="h-7 w-7 rounded-full border-stone-200 bg-white px-0 text-[10px] text-stone-700 hover:bg-stone-50 sm:h-8 sm:w-fit sm:px-3 sm:text-xs"
@@ -284,7 +291,7 @@ export function ImageResults({
                                 >
                                   <Sparkles className="size-3 sm:size-4" />
                                   <span className="hidden sm:inline">加入编辑</span>
-                                </Button>
+                                </Button>}
                                 <Button
                                   variant="outline"
                                   size="sm"

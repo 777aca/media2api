@@ -37,6 +37,7 @@ DEFAULT_TESTS = [
     "test.test_codex_text_service",
     "test.test_codex_image_service",
     "test.test_codex_image_integration",
+    "test.test_image_output_formats",
     "test.test_web_image_25",
     "test.test_codex_protocol_errors",
     "test.test_proxy_service",

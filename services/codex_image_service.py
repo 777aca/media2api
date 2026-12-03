@@ -9,6 +9,8 @@ import warnings
 from PIL import Image
 
 from services.codex_client import codex_headers
+from services.generation_context import checkpoint
+from services.image_output import NATIVE_OUTPUT_FORMATS, validate_static_svg
 from services.openai_backend_api import OpenAIBackendAPI
 from utils.helper import all_web_image_models
 
@@ -36,37 +38,48 @@ def _invalid_input() -> CodexImageError:
                            code="invalid_image_input", error_type="invalid_request_error")
 
 
-def _invalid_output() -> CodexImageError:
-    return CodexImageError("The selected image model returned invalid PNG image data.", code="invalid_upstream_image")
+def _invalid_output(output_format: str = "png") -> CodexImageError:
+    return CodexImageError(f"The selected image model returned invalid {output_format.upper()} image data.",
+                           code="invalid_upstream_image")
 
 
-def _validated_image(value: object, *, output: bool = False) -> tuple[bytes, str]:
-    error = _invalid_output if output else _invalid_input
+def _validated_image(value: object, *, output_format: str | None = None) -> tuple[bytes, str]:
+    error = _invalid_output(output_format) if output_format else _invalid_input()
     if not isinstance(value, str) or not value.strip():
-        raise error()
+        raise error
     encoded = value.strip()
     if encoded.startswith("data:"):
         header, separator, encoded = encoded.partition(",")
         if not separator or not header.startswith("data:image/") or not header.endswith(";base64"):
-            raise error()
+            raise error
     if len(encoded) > ((_MAX_IMAGE_BYTES + 2) // 3) * 4:
-        raise error()
+        raise error
     try:
         data = base64.b64decode(encoded, validate=True)
         if not data or len(data) > _MAX_IMAGE_BYTES:
             raise ValueError("invalid image length")
+        if output_format == "svg":
+            validate_static_svg(data)
+            return data, NATIVE_OUTPUT_FORMATS[output_format]
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
             with Image.open(BytesIO(data)) as image:
                 image_format = image.format
                 image.verify()
             with Image.open(BytesIO(data)) as image:
-                image.load()
+                if output_format == "gif":
+                    if image_format != "GIF" or not 2 <= image.n_frames <= 16:
+                        raise ValueError("invalid GIF frame count")
+                    for frame in range(image.n_frames):
+                        image.seek(frame)
+                        image.load()
+                else:
+                    image.load()
         mime = _INPUT_IMAGE_MIME_TYPES.get(str(image_format))
-        if mime is None or (output and image_format != "PNG"):
+        if mime is None or (output_format and image_format != output_format.upper()):
             raise ValueError("unsupported image encoding")
     except (binascii.Error, ValueError, OSError, SyntaxError, Image.DecompressionBombError, Image.DecompressionBombWarning):
-        raise error() from None
+        raise error from None
     return data, mime
 
 
@@ -91,14 +104,19 @@ def _mask_data_uri(value: str, first_image: str) -> str:
 
 def build_codex_image_request(*, model: str, prompt: str, images: list[str] | None = None,
                              mask: str | None = None, size: str | None = None,
-                             quality: str = "auto") -> tuple[str, dict[str, object]]:
+                             quality: str = "auto", output_format: str = "png",
+                             frame_count: int | None = None, frame_duration_ms: int | None = None) -> tuple[str, dict[str, object]]:
     model = model.strip()
     if model not in all_web_image_models():
         raise CodexImageError("Unsupported image model. Use a model listed in the image model catalog.",
                               status_code=400, code="unsupported_image_model", error_type="invalid_request_error")
     if not prompt.strip():
         raise CodexImageError("prompt is required", status_code=400, code="invalid_prompt", error_type="invalid_request_error")
-    payload: dict[str, object] = {"model": model, "prompt": prompt, "output_format": "png", "n": 1}
+    payload: dict[str, object] = {"model": model, "prompt": prompt, "output_format": output_format, "n": 1}
+    if frame_count is not None:
+        payload["frame_count"] = frame_count
+    if frame_duration_ms is not None:
+        payload["frame_duration_ms"] = frame_duration_ms
     if size:
         payload["size"] = size
     if quality:
@@ -147,42 +165,48 @@ def _upstream_error(status: int, payload: object) -> CodexImageError:
     return error
 
 
-def parse_codex_image_response(payload: object) -> list[dict[str, str]]:
+def parse_codex_image_response(payload: object, *, output_format: str = "png") -> list[dict[str, str]]:
     if not isinstance(payload, dict):
-        raise _invalid_output()
+        raise _invalid_output(output_format)
     if payload.get("error"):
         raise _upstream_error(200, payload)
     items = payload.get("data")
     if not isinstance(items, list):
-        raise _invalid_output()
+        raise _invalid_output(output_format)
     if not items:
         raise CodexImageError("The selected image model returned no image output.", code="empty_upstream_image")
     result: list[dict[str, str]] = []
     for item in items:
         if not isinstance(item, dict):
-            raise _invalid_output()
-        data, _mime = _validated_image(item.get("b64_json"), output=True)
+            raise _invalid_output(output_format)
+        data, _mime = _validated_image(item.get("b64_json"), output_format=output_format)
         revised_prompt = item.get("revised_prompt")
         if revised_prompt is not None and not isinstance(revised_prompt, str):
-            raise _invalid_output()
+            raise _invalid_output(output_format)
         result.append({"b64_json": base64.b64encode(data).decode("ascii"), "revised_prompt": revised_prompt or ""})
     return result
 
 
 def generate_codex_image(backend: OpenAIBackendAPI, *, model: str, prompt: str,
                          images: list[str] | None = None, mask: str | None = None,
-                         size: str | None = None, quality: str = "auto") -> list[dict[str, str]]:
+                         size: str | None = None, quality: str = "auto", output_format: str = "png",
+                         frame_count: int | None = None, frame_duration_ms: int | None = None) -> list[dict[str, str]]:
     """每次只生成一张；n / 账号并发 / 结算由既有图片池负责。"""
-    path, payload = build_codex_image_request(model=model, prompt=prompt, images=images, mask=mask, size=size, quality=quality)
+    path, payload = build_codex_image_request(
+        model=model, prompt=prompt, images=images, mask=mask, size=size, quality=quality,
+        output_format=output_format, frame_count=frame_count, frame_duration_ms=frame_duration_ms,
+    )
     if not backend.access_token:
         raise CodexImageError("An authenticated account is required for this image model.", code="model_unavailable")
     response = None
     try:
         from services.diagnostic_context import upstream_request
         upstream_request(payload["model"], "codex", backend.account, input_count=len(payload.get("images") or []))
+        headers = codex_headers(backend.access_token, backend.account)
+        checkpoint("submitting")
         response = backend.session.post(
             backend.base_url + path, json=payload,
-            headers=codex_headers(backend.access_token, backend.account), timeout=(30, 1200),
+            headers=headers, timeout=(30, 1200),
         )
         try:
             response_payload = response.json()
@@ -190,7 +214,7 @@ def generate_codex_image(backend: OpenAIBackendAPI, *, model: str, prompt: str,
             response_payload = None
         if not 200 <= response.status_code < 300:
             raise _upstream_error(response.status_code, response_payload)
-        images_result = parse_codex_image_response(response_payload)
+        images_result = parse_codex_image_response(response_payload, output_format=output_format)
         if len(images_result) != 1:
             raise CodexImageError("The image model returned an unexpected image count.", code="invalid_upstream_image_count")
         return images_result
@@ -199,6 +223,8 @@ def generate_codex_image(backend: OpenAIBackendAPI, *, model: str, prompt: str,
     except Exception as exc:
         # 仅 DNS、TCP 连接及 TLS 握手失败确认尚未提交请求；读取超时不能自动重发。
         retryable = getattr(exc, "code", None) in {5, 6, 7, 35, 60}
+        if retryable:
+            checkpoint("rejected")
         raise CodexImageError("The image model connection failed. Please retry later.",
                               code="upstream_connection_failed", retryable_connection=retryable) from None
     finally:

@@ -5,6 +5,7 @@ from typing import Any, Iterator
 
 from PIL import Image
 
+from services.image_output import parse_output_options
 from services.protocol.conversation import (
     ConversationRequest,
     ImageGenerationError,
@@ -56,6 +57,7 @@ def _composite_mask(
 
 
 def handle(body: dict[str, Any]) -> dict[str, Any] | Iterator[dict[str, Any]]:
+    output_options = parse_output_options(body, edit=True)
     prompt = str(body.get("prompt") or "")
     images = body.get("images") or []
     masks = body.get("mask") or []
@@ -99,6 +101,7 @@ def handle(body: dict[str, Any]) -> dict[str, Any] | Iterator[dict[str, Any]]:
         images=encoded_images,
         message_as_error=True,
         progress_callback=progress_callback,
+        **output_options,
     ))
     if body.get("stream"):
         return stream_image_chunks(outputs)

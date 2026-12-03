@@ -16,6 +16,7 @@ from services.config import config
 from services.codex_text_service import CodexTextBackend
 from services.image_storage_service import image_storage_service
 from services.image_calibration import calibrate_image
+from services.image_output import validate_gif_size
 from services.image_resolution import validate_image_size
 from services.model_service import ModelUnavailableError, model_catalog_service
 from services.openai_backend_api import ImageContentPolicyError, ImagePollTimeoutError, OpenAIBackendAPI
@@ -291,7 +292,7 @@ def format_image_result(
     created: int | None = None,
     message: str = "",
     *, requested_size: str | None = None, progress_callback: Callable[[str], None] | None = None,
-    max_images: int | None = None,
+    max_images: int | None = None, output_format: str | None = None,
 ) -> dict[str, Any]:
     if max_images is not None:
         items = [item for item in items if str(item.get("b64_json") or "").strip()][:max_images]
@@ -302,6 +303,17 @@ def format_image_result(
         if not b64_json:
             continue
         revised_prompt = str(item.get("revised_prompt") or prompt).strip() or prompt
+        if output_format:
+            image_data = base64.b64decode(b64_json)
+            output = {
+                "url": image_storage_service.save(image_data, base_url, output_format=output_format).url,
+                "revised_prompt": revised_prompt,
+                "output_format": output_format,
+            }
+            if response_format == "b64_json":
+                output["b64_json"] = b64_json
+            data.append(output)
+            continue
         settings = config.get_image_calibration_settings()
         if settings["enabled"] and requested_size not in {None, "auto", ""} and progress_callback:
             progress_callback("calibrating_image")
@@ -336,9 +348,18 @@ class ConversationRequest:
     message_as_error: bool = False
     progress_callback: Any = None  # Callable[[str], None] | None
     generation_context: GenerationContext | None = None
+    output_format: str | None = None
+    frame_count: int | None = None
+    frame_duration_ms: int | None = None
 
     def __post_init__(self) -> None:
-        self.size = validate_image_size(self.size)
+        validator = validate_gif_size if self.output_format == "gif" else validate_image_size
+        self.size = validator(self.size)
+
+    def image_channel(self) -> str:
+        if self.output_format:
+            return "codex_images"
+        return "codex" if is_codex_image_model(self.model) else "web"
 
 
 @dataclass

@@ -3,6 +3,7 @@
 import localforage from "localforage";
 
 import { parseImageProcessing, type ImageProcessingMetadata } from "@/lib/image-resolution";
+import { parseImageOutputFormat, type ImageOutputFormat } from "@/lib/image-output";
 
 import type { ImageModel } from "@/lib/api";
 
@@ -27,6 +28,7 @@ export type StoredImage = ImageProcessingMetadata & {
   b64_json?: string;
   url?: string;
   revised_prompt?: string;
+  outputFormat?: ImageOutputFormat;
   error?: string;
   startTime?: number;
   elapsedSecs?: number;
@@ -47,6 +49,7 @@ export type ImageTurn = {
   ratio: string;
   tier: string;
   quality: string;
+  outputFormat?: ImageOutputFormat;
   images: StoredImage[];
   createdAt: string;
   status: ImageTurnStatus;
@@ -89,6 +92,7 @@ function normalizeStoredImage(image: StoredImage): StoredImage {
     taskStatus: image.taskStatus === "queued" || image.taskStatus === "running" ? image.taskStatus : undefined,
     url: typeof image.url === "string" && image.url ? image.url : undefined,
     revised_prompt: typeof image.revised_prompt === "string" ? image.revised_prompt : undefined,
+    outputFormat: parseImageOutputFormat(image.outputFormat),
     startTime: typeof image.startTime === "number" ? image.startTime : undefined,
     elapsedSecs: typeof image.elapsedSecs === "number" ? image.elapsedSecs : undefined,
     elapsedUpdatedAt: typeof image.elapsedUpdatedAt === "number" ? image.elapsedUpdatedAt : undefined,
@@ -165,6 +169,7 @@ function normalizeTurn(turn: ImageTurn & Record<string, unknown>): ImageTurn {
     ratio: typeof turn.ratio === "string" && turn.ratio ? turn.ratio : "1:1",
     tier: typeof turn.tier === "string" && turn.tier ? turn.tier : "1k",
     quality: typeof turn.quality === "string" && turn.quality ? turn.quality : "auto",
+    outputFormat: parseImageOutputFormat(turn.outputFormat),
     images: normalizedImages,
     createdAt: String(turn.createdAt || new Date().toISOString()),
     status:
