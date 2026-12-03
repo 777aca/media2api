@@ -16,13 +16,13 @@ from fastapi import HTTPException
 from PIL import Image
 
 from services.config import DATA_DIR, ConfigStore, config
-from services.image_output import NATIVE_OUTPUT_FORMATS
+from services.image_output import CONVERTED_OUTPUT_FORMATS, NATIVE_OUTPUT_FORMATS
 from utils.log import logger
 
 IMAGE_INDEX_FILE = DATA_DIR / "image_index.json"
 IMAGE_INDEX_LOCK = Lock()
-IMAGE_CONTENT_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
-                       **{f".{key}": value for key, value in NATIVE_OUTPUT_FORMATS.items()}}
+IMAGE_CONTENT_TYPES = {".png": "image/png", ".jpg": "image/jpeg",
+                       **{f".{key}": value for key, value in (NATIVE_OUTPUT_FORMATS | CONVERTED_OUTPUT_FORMATS).items()}}
 IMAGE_EXTENSIONS = set(IMAGE_CONTENT_TYPES)
 IMAGE_TIMEZONE = timezone(timedelta(hours=8))
 
@@ -425,7 +425,7 @@ class ImageStorageService:
         return f"{(base_url or config.base_url).rstrip('/')}/images/{safe_rel}"
 
     def make_relative_path(self, image_data: bytes, *, output_format: str = "png") -> str:
-        if output_format != "png" and output_format not in NATIVE_OUTPUT_FORMATS:
+        if output_format != "png" and output_format not in NATIVE_OUTPUT_FORMATS and output_format not in CONVERTED_OUTPUT_FORMATS:
             raise ValueError("unsupported image storage format")
         file_hash = hashlib.md5(image_data).hexdigest()
         filename = f"{int(time.time())}_{file_hash}.{output_format}"

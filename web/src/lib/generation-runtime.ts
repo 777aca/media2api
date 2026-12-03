@@ -1,6 +1,6 @@
 import { httpRequest } from "./request";
 import type { ImageTask } from "./api";
-import type { ImageOutputFormat } from "./image-output";
+import { supportsOutputCompression, type ImageOutputSettings } from "./image-output";
 
 export type QueueSettings = {
   global_concurrency: number;
@@ -78,14 +78,24 @@ export function parseTasks(value: unknown): ImageTask[] {
   return source.items;
 }
 
-export async function createImageTaskBatch(taskIds: string[], files: File[], prompt: string, model: string, size: string, quality: string, outputFormat?: ImageOutputFormat) {
+export async function createImageTaskBatch(
+  taskIds: string[], files: File[], prompt: string, model: string, size: string, quality: string,
+  { outputFormat, gifTiming, outputCompression, background, complexity }: ImageOutputSettings = {},
+) {
   if (taskIds.length !== 1) throw new Error("每次请求仅支持生成 1 张图片，不支持批量生成");
   const fields = { client_task_id: `batch:${taskIds[0]}`, client_task_ids: taskIds, prompt, model, size, quality,
-    ...(outputFormat && outputFormat !== "png" ? { output_format: outputFormat } : {}) };
+    ...(outputFormat && outputFormat !== "png" ? { output_format: outputFormat } : {}),
+    ...(outputFormat === "gif" && gifTiming ? { frame_count: gifTiming.frameCount, frame_duration_ms: gifTiming.frameDurationMs } : {}),
+    ...(outputFormat && supportsOutputCompression(outputFormat) && outputCompression !== undefined ? { output_compression: outputCompression } : {}),
+    ...(background ? { background } : {}),
+    ...(complexity ? { complexity } : {}),
+  };
   let body: FormData | typeof fields = fields;
   if (files.length) {
     const form = new FormData();
-    for (const [key, value] of Object.entries(fields)) form.append(key, Array.isArray(value) ? JSON.stringify(value) : value);
+    for (const [key, value] of Object.entries(fields)) {
+      form.append(key, Array.isArray(value) ? JSON.stringify(value) : String(value));
+    }
     files.forEach((file) => form.append("image", file));
     body = form;
   }

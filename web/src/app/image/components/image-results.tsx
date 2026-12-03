@@ -6,7 +6,7 @@ import { Clock3, Download, EyeOff, LoaderCircle, RotateCcw, Sparkles, Trash2 } f
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { imageProcessingLabel } from "@/lib/image-resolution";
-import { imageFormatFromSource, imageOutputMime, type ImageOutputFormat } from "@/lib/image-output";
+import { imageFormatFromSource, imageOutputMime, isEditableOutputFormat, type ImageOutputFormat } from "@/lib/image-output";
 import type { ImageConversation, ImageTurnStatus, StoredImage, StoredReferenceImage } from "@/store/image-conversations";
 
 export type ImageLightboxItem = {
@@ -282,7 +282,7 @@ export function ImageResults({
                                 </span>}
                               </div>
                               <div className="flex items-center gap-1.5">
-                                {resultFormat(image) === "png" && <Button
+                                {isEditableOutputFormat(resultFormat(image)) && <Button
                                   variant="outline"
                                   size="sm"
                                   className="h-7 w-7 rounded-full border-stone-200 bg-white px-0 text-[10px] text-stone-700 hover:bg-stone-50 sm:h-8 sm:w-fit sm:px-3 sm:text-xs"

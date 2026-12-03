@@ -5,7 +5,7 @@ from typing import Any, Iterator
 
 from PIL import Image
 
-from services.image_output import parse_output_options
+from services.image_output import BACKGROUND_MODELS, parse_output_options
 from services.protocol.conversation import (
     ConversationRequest,
     ImageGenerationError,
@@ -61,7 +61,15 @@ def handle(body: dict[str, Any]) -> dict[str, Any] | Iterator[dict[str, Any]]:
     prompt = str(body.get("prompt") or "")
     images = body.get("images") or []
     masks = body.get("mask") or []
+    markup_images = body.get("markup") or []
     model = str(body.get("model") or "gpt-image-2")
+    markup = None
+    if markup_images:
+        encoded_markup = encode_images(markup_images)
+        if len(markup_images) != 1 or not encoded_markup or masks or model.strip().lower() not in BACKGROUND_MODELS:
+            raise ImageGenerationError("markup 需使用 GPT Image 2.5 或 2.6，且只接受一张标注图，不能与 mask 共用",
+                                       status_code=400, error_type="invalid_request_error", code="invalid_markup", param="markup")
+        markup = encoded_markup[0]
     from services.providers.grok_catalog import is_grok
     if is_grok(model):
         if masks:
@@ -75,7 +83,10 @@ def handle(body: dict[str, Any]) -> dict[str, Any] | Iterator[dict[str, Any]]:
     if web_model_25 and masks and not encode_images(masks):
         raise ImageGenerationError("The image mask is empty.", status_code=400,
                                    error_type="invalid_request_error", code="invalid_mask", param="mask")
-    if web_model_25 and masks:
+    native_mask = None
+    if masks and (output_options.get("background") or output_options.get("complexity")):
+        native_mask = encode_images(masks)[0]
+    elif web_model_25 and masks:
         # 单个 mask 只作用于第一张参考图，网页通道通过透明度传递编辑区域。
         images = _composite_mask(images[:1], masks, validate_masks=True) + images[1:]
     else:
@@ -99,6 +110,8 @@ def handle(body: dict[str, Any]) -> dict[str, Any] | Iterator[dict[str, Any]]:
         response_format=response_format,
         base_url=base_url,
         images=encoded_images,
+        mask=native_mask,
+        markup=markup,
         message_as_error=True,
         progress_callback=progress_callback,
         **output_options,

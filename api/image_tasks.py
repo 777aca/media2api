@@ -85,7 +85,7 @@ def create_router() -> APIRouter:
         authorization: str | None = Header(default=None),
     ):
         identity = require_identity(authorization)
-        payload, image_sources, mask_sources = await parse_image_edit_request(request)
+        payload, image_sources, mask_sources, markup_sources = await parse_image_edit_request(request)
         client_task_id = str(payload.get("client_task_id") or "").strip()
         if not client_task_id:
             raise HTTPException(status_code=400, detail={"error": "client_task_id is required"})
@@ -97,6 +97,7 @@ def create_router() -> APIRouter:
         try:
             images = await read_image_sources(image_sources)
             masks = await read_image_sources(mask_sources) if mask_sources else None
+            markup = await read_image_sources(markup_sources) if markup_sources else None
         except HTTPException as exc:
             call.log("调用失败", status="failed", error=str(exc.detail))
             raise
@@ -114,6 +115,7 @@ def create_router() -> APIRouter:
                 base_url=resolve_image_base_url(request),
                 images=images,
                 masks=masks,
+                markup=markup,
                 **{key: payload[key] for key in (*OUTPUT_FIELDS, "stream") if payload.get(key) is not None},
             )
         except ValueError as exc:

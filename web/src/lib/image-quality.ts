@@ -1,3 +1,5 @@
+import { isGrokImageModel } from "./image-output";
+
 type ImageQualityOption = {
   value: string;
   label: string;
@@ -19,7 +21,7 @@ const image25QualityOptions: readonly ImageQualityOption[] = [
 ];
 
 export function getImageQualityOptions(model: string): readonly ImageQualityOption[] {
-  if (model.startsWith("grok-")) return [{ value: "auto", label: "自动" }];
+  if (isGrokImageModel(model)) return [{ value: "auto", label: "自动" }];
   // 与后端发现规则一致：gpt-image-N.N-后缀 形式的网页图片型号支持扩展档位。
   return webImageModelPattern.test(model.trim().toLowerCase())
     ? image25QualityOptions

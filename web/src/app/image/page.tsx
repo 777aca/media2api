@@ -46,8 +46,13 @@ import {
   type StoredReferenceImage,
 } from "@/store/image-conversations";
 
-import { IMAGE_SIZE_PRESETS, imageSizeError, parseImageProcessing } from "@/lib/image-resolution";
-import { parseImageOutputFormat, supportsImageOutputFormats, type ImageOutputFormat } from "@/lib/image-output";
+import { IMAGE_SIZE_PRESETS, imageSizeError, imageSizePresetsForModel, parseImageProcessing } from "@/lib/image-resolution";
+import {
+  DEFAULT_GIF_DRAFT, GIF_TIMING_ERROR, gifFrameSize, imageFormatFromSource, imageOutputFormats, imageOutputMime,
+  isEditableOutputFormat, isGrokImageModel, parseGifTiming, parseImageOutputFormat, parseOutputCompression,
+  supportsImageBackground, supportsImageComplexity, supportsOutputCompression,
+  type GifDraft, type ImageBackground, type ImageComplexity, type ImageOutputFormat,
+} from "@/lib/image-output";
 import { normalizeImageQuality } from "@/lib/image-quality";
 import { isAutomaticImageRecovery, imageRecoveryMessage } from "@/lib/image-recovery";
 
@@ -163,11 +168,8 @@ function buildReferenceImageFromResult(image: StoredImage, fileName: string): St
     return null;
   }
 
-  return {
-    name: fileName,
-    type: "image/png",
-    dataUrl: `data:image/png;base64,${image.b64_json}`,
-  };
+  const mime = imageOutputMime[image.outputFormat || imageFormatFromSource(image.url)];
+  return { name: fileName, type: mime, dataUrl: `data:${mime};base64,${image.b64_json}` };
 }
 
 async function fetchImageAsFile(url: string, fileName: string) {
@@ -487,8 +489,20 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
   const [referenceImageFiles, setReferenceImageFiles] = useState<File[]>([]);
   const [referenceImages, setReferenceImages] = useState<StoredReferenceImage[]>([]);
   const [preferredFormat, setPreferredFormat] = useState<ImageOutputFormat>("png");
-  const outputFormat = supportsImageOutputFormats(imageModel) && !(preferredFormat === "svg" && referenceImages.length)
+  const [gifDraft, setGifDraft] = useState<GifDraft>(DEFAULT_GIF_DRAFT);
+  const [preferredBackground, setPreferredBackground] = useState<ImageBackground>();
+  const [preferredComplexity, setPreferredComplexity] = useState<ImageComplexity>();
+  const [compressionDraft, setCompressionDraft] = useState("100");
+  const outputFormat = imageOutputFormats(imageModel).includes(preferredFormat) && !(preferredFormat === "svg" && referenceImages.length)
     ? preferredFormat : "png";
+  const background = supportsImageBackground(imageModel) && isEditableOutputFormat(outputFormat) &&
+    !(preferredBackground === "transparent" && outputFormat === "jpeg") ? preferredBackground : undefined;
+  const complexity = supportsImageComplexity(imageModel) ? preferredComplexity : undefined;
+  const canSetCompression = supportsOutputCompression(outputFormat);
+  const outputCompression = canSetCompression ? parseOutputCompression(compressionDraft) : undefined;
+  const selectedRatio = isGrokImageModel(imageModel) && !imageSizePresetsForModel(imageModel).some(
+    (preset) => preset.ratio === imageRatio && preset.tier === imageTier,
+  ) ? "auto" : imageRatio;
   const [conversations, setConversations] = useState<ImageConversation[]>([]);
   const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null);
   const [isLoadingHistory, setIsLoadingHistory] = useState(true);
@@ -1130,7 +1144,8 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
                 referenceImage: image,
                 file: dataUrlToFile(image.dataUrl, image.name, image.type),
               }
-            : await buildReferenceImageFromStoredImage(image, `conversation-${conversationId}-${Date.now()}.png`);
+            : await buildReferenceImageFromStoredImage(image,
+              `conversation-${conversationId}-${Date.now()}.${image.outputFormat || imageFormatFromSource(image.url)}`);
         if (!nextReference) {
           return;
         }
@@ -1159,13 +1174,28 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
 
     setSelectedConversationId(conversationId);
     setImagePrompt(turn.prompt);
-    setImageRatio(turn.ratio);
-    setImageTier(turn.tier);
-    const parsedSize = parseImageSize(turn.size);
-    setImageWidth(parsedSize.width);
-    setImageHeight(parsedSize.height);
+    if (turn.outputFormat === "gif") {
+      const customSize = turn.size && turn.size !== "auto" ? parseImageSize(turn.size) : null;
+      setGifDraft({
+        ...DEFAULT_GIF_DRAFT,
+        ...(customSize ? { ...customSize, sizeMode: "custom" } : {}),
+        ...(turn.gifTiming ? {
+          frameCount: String(turn.gifTiming.frameCount),
+          frameDurationMs: String(turn.gifTiming.frameDurationMs),
+        } : {}),
+      });
+    } else {
+      setImageRatio(turn.ratio);
+      setImageTier(turn.tier);
+      const parsedSize = parseImageSize(turn.size);
+      setImageWidth(parsedSize.width);
+      setImageHeight(parsedSize.height);
+    }
     setImageQuality(normalizeImageQuality(turn.model, turn.quality));
     setPreferredFormat(turn.outputFormat || "png");
+    setPreferredBackground(turn.background);
+    setPreferredComplexity(turn.complexity);
+    setCompressionDraft(String(turn.outputCompression ?? 100));
     setImageModel(turn.model);
     setReferenceImages(turn.referenceImages);
     setReferenceImageFiles(
@@ -1258,7 +1288,7 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
         await applyTasks(existing.items);
         if (existing.missing_ids.length) {
           const submitted = await createImageTaskBatch(existing.missing_ids, referenceFiles, activeTurn.prompt, activeTurn.model,
-            activeTurn.size, activeTurn.quality, activeTurn.outputFormat);
+            activeTurn.size, activeTurn.quality, activeTurn);
           await applyTasks(submitted);
         }
 
@@ -1360,6 +1390,10 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
         tier: sourceTurn.tier,
         quality: sourceTurn.quality,
         outputFormat: sourceTurn.outputFormat,
+        gifTiming: sourceTurn.gifTiming,
+        background: sourceTurn.background,
+        complexity: sourceTurn.complexity,
+        outputCompression: sourceTurn.outputCompression,
         images: createLoadingImages(nextTurnId, count),
         createdAt: now,
         status: "queued",
@@ -1480,9 +1514,13 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
     const now = new Date().toISOString();
     const conversationId = targetConversation?.id ?? createId();
     const turnId = createId();
-    const imageSize = imageRatio === "auto" ? "auto" : `${imageWidth}x${imageHeight}`;
+    const isGif = outputFormat === "gif";
+    const imageSize = isGif ? gifFrameSize(gifDraft) : selectedRatio === "auto" ? "auto" : `${imageWidth}x${imageHeight}`;
+    const gifTiming = isGif ? parseGifTiming(gifDraft) : undefined;
     const sizeError = imageSizeError(imageSize, outputFormat);
     if (sizeError) { toast.error(sizeError); return; }
+    if (isGif && !gifTiming) { toast.error(GIF_TIMING_ERROR); return; }
+    if (canSetCompression && outputCompression === undefined) { toast.error("压缩设置须为 0–100 的整数"); return; }
     const draftTurn: ImageTurn = {
       id: turnId,
       prompt,
@@ -1491,10 +1529,14 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
       referenceImages: effectiveImageMode === "edit" ? referenceImages : [],
       count: 1,
       size: imageSize,
-      ratio: imageRatio,
-      tier: imageTier,
+      ratio: isGif ? gifDraft.sizeMode : selectedRatio,
+      tier: isGif ? gifDraft.sizeMode : imageTier,
       quality: qualityForModel,
       outputFormat,
+      gifTiming,
+      background,
+      complexity,
+      outputCompression,
       images: createLoadingImages(turnId, 1),
       createdAt: now,
       status: "queued",
@@ -1646,12 +1688,16 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
 
           <ImageComposer
             prompt={imagePrompt}
-            imageRatio={imageRatio}
+            imageRatio={selectedRatio}
             imageTier={imageTier}
             imageWidth={imageWidth}
             imageHeight={imageHeight}
             imageQuality={qualityForModel}
             outputFormat={outputFormat}
+            gifDraft={gifDraft}
+            background={background}
+            complexity={complexity}
+            compressionDraft={compressionDraft}
             imageModel={imageModel}
             imageModels={imageModels}
             availableQuota={availableQuota}
@@ -1665,13 +1711,11 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
             onImageWidthChange={setImageWidth}
             onImageHeightChange={setImageHeight}
             onImageQualityChange={setImageQuality}
-            onOutputFormatChange={(format) => {
-              setPreferredFormat(format);
-              if (format === "gif" && outputFormat !== "gif") {
-                setImageRatio("auto");
-                setImageTier("auto");
-              }
-            }}
+            onOutputFormatChange={setPreferredFormat}
+            onGifDraftChange={setGifDraft}
+            onBackgroundChange={setPreferredBackground}
+            onComplexityChange={setPreferredComplexity}
+            onCompressionDraftChange={setCompressionDraft}
             onImageModelChange={(model) => {
               setImageModel(model);
               setImageQuality((quality) => normalizeImageQuality(model, quality));

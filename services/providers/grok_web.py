@@ -406,7 +406,8 @@ class GrokWeb:
         account_evidence(self.account, "grok_web")
         spec = resolve(request.model)
         ratio = {"1024x1024": "1:1", "1536x1024": "3:2", "1024x1536": "2:3",
-                 "1792x1024": "3:2", "1024x1792": "2:3", "1280x720": "16:9", "720x1280": "9:16"}.get(request.size, "auto")
+                 "1792x1024": "3:2", "1024x1792": "2:3", "1280x720": "16:9", "720x1280": "9:16",
+                 "1536x864": "16:9", "864x1536": "9:16"}.get(request.size, "auto")
         from services.generation_context import checkpoint
         if request.images:
             if spec.capability != "image_edit":

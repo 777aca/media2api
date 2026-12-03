@@ -7,6 +7,7 @@ import time
 
 from services.generation_context import checkpoint, execution_checkpoint, ExecutionCheckpoint
 from services.generation_errors import RetryImage, classify_image_error
+from services.image_output import NATIVE_OUTPUT_FORMATS
 
 
 def execute_image(request, index: int, total: int, row: dict):
@@ -30,7 +31,7 @@ def execute_image(request, index: int, total: int, row: dict):
         if "raw_images" in row:
             data = format_image_result(row["raw_images"], request.prompt, request.response_format, request.base_url,
                                        requested_size=request.size, progress_callback=request.progress_callback, max_images=1,
-                                       output_format=request.output_format)["data"]
+                                       **request.result_format_options())["data"]
             return [ImageOutput(kind="result", model=request.model, index=index, total=total, data=data, conversation_id=row.get("conversation_id") or "")]
         while recovering or len(attempted) < 3:
             try:
@@ -66,20 +67,23 @@ def execute_image(request, index: int, total: int, row: dict):
                                 from services.generation_context import save_raw_images
                                 save_raw_images(items)
                             data = format_image_result(items, request.prompt, request.response_format, request.base_url,
-                                                       requested_size=request.size, progress_callback=request.progress_callback, max_images=1)["data"]
+                                                       requested_size=request.size, progress_callback=request.progress_callback, max_images=1,
+                                                       **request.result_format_options())["data"]
                             if not data:
                                 raise ImageGenerationError("原任务尚无可读取图片", code="upstream_image_timeout")
                             outputs = [ImageOutput(kind="result", model=request.model, index=index, total=total, data=data, conversation_id=conversation_id)]
-                        elif request.output_format:
+                        elif request.needs_independent_image_api():
                             from services.codex_image_service import generate_codex_image
                             items = generate_codex_image(
                                 backend, model=request.model.strip().lower(), prompt=prompt_with_global_system(request.prompt),
-                                images=request.images, size=request.size, quality=request.quality,
-                                output_format=request.output_format, frame_count=request.frame_count,
-                                frame_duration_ms=request.frame_duration_ms,
+                                images=request.images, mask=request.mask, size=request.size, quality=request.quality,
+                                output_format=request.output_format if request.output_format in NATIVE_OUTPUT_FORMATS else "png",
+                                frame_count=request.frame_count, frame_duration_ms=request.frame_duration_ms,
+                                background=request.background, complexity=request.complexity, markup=request.markup,
                             )
                             data = format_image_result(items, request.prompt, request.response_format, request.base_url,
-                                                       max_images=1, output_format=request.output_format)["data"]
+                                                       max_images=1, requested_size=request.size, progress_callback=request.progress_callback,
+                                                       **request.result_format_options())["data"]
                             outputs = [ImageOutput(kind="result", model=request.model, index=index, total=total, data=data)]
                         else:
                             stream_fn = stream_codex_image_outputs if channel == "codex" else stream_image_outputs

@@ -157,7 +157,7 @@ class GenerationRuntime:
         if not identity or not identity.get("enabled", True):
             raise GenerationRuntimeError("API Key 已禁用或删除", "image_key_disabled", 403)
         payload = {field.name: getattr(request, field.name) for field in fields(request) if field.name not in {"progress_callback", "generation_context"}}
-        for key in OUTPUT_FIELDS:
+        for key in (*OUTPUT_FIELDS, "markup"):
             if payload.get(key) is None:
                 payload.pop(key, None)
         if type(request.n) is not int or not 1 <= request.n <= 16:
@@ -183,8 +183,12 @@ class GenerationRuntime:
                     return existing
                 job_id = uuid.uuid4().hex
                 images, mask = payload.pop("images", None), payload.pop("mask", None)
-                if images or mask:
-                    self._write_json(job_id, "inputs.json", {"images": images, "mask": mask})
+                markup = payload.pop("markup", None)
+                if images or mask or markup:
+                    inputs = {"images": images, "mask": mask}
+                    if markup:
+                        inputs["markup"] = markup
+                    self._write_json(job_id, "inputs.json", inputs)
                     payload["has_inputs"] = True
                 task_id = self.store.submit(job_id=job_id, identity=identity, endpoint=context.endpoint,
                                             external_id=context.idempotency_key, fingerprint=fingerprint,
@@ -413,7 +417,7 @@ class GenerationRuntime:
                     # snapshot below, never another persisted copy of the source material.
                     inputs = json.loads(self._private_path(row["job_id"], "inputs.json").read_text(encoding="utf-8"))
                     if isinstance(inputs, dict):
-                        request_params.update({key: inputs[key] for key in ("images", "mask")
+                        request_params.update({key: inputs[key] for key in ("images", "mask", "markup")
                                                if inputs.get(key) is not None})
                 except (OSError, ValueError):
                     # Retention cleanup or an unreadable input must not drop the call log.

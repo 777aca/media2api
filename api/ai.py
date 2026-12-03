@@ -170,7 +170,7 @@ def create_router() -> APIRouter:
             authorization: str | None = Header(default=None),
     ):
         identity = require_identity(authorization)
-        payload, image_sources, mask_sources = await parse_image_edit_request(request)
+        payload, image_sources, mask_sources, markup_sources = await parse_image_edit_request(request)
         prompt = str(payload["prompt"])
         model = str(payload["model"])
         call = LoggedCall(identity, "/v1/images/edits", model, "图生图", request_text=prompt,
@@ -180,6 +180,8 @@ def create_router() -> APIRouter:
             payload["images"] = await read_image_sources(image_sources)
             if mask_sources:
                 payload["mask"] = await read_image_sources(mask_sources)
+            if markup_sources:
+                payload["markup"] = await read_image_sources(markup_sources)
         except HTTPException as exc:
             call.log("调用失败", status="failed", error=str(exc.detail))
             raise

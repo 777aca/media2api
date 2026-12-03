@@ -9,9 +9,14 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Textarea } from "@/components/ui/textarea";
 import type { ImageModel } from "@/lib/api";
 import { cn } from "@/lib/utils";
-import { IMAGE_SIZE_PRESETS, imageSizeError, isExperimentalSize } from "@/lib/image-resolution";
+import { imageSizeError, imageSizePresetsForModel, isExperimentalSize } from "@/lib/image-resolution";
 import { getImageQualityOptions } from "@/lib/image-quality";
-import { supportsImageOutputFormats, type ImageOutputFormat } from "@/lib/image-output";
+import {
+  GIF_FRAME_COUNT, GIF_FRAME_DURATION_MS, GIF_TIMING_ERROR, gifFrameSize, imageOutputFormats,
+  isEditableOutputFormat, isGrokImageModel, parseGifTiming, parseImageBackground, parseImageComplexity,
+  parseOutputCompression, supportsImageBackground, supportsImageComplexity, supportsOutputCompression,
+  type GifDraft, type ImageBackground, type ImageComplexity, type ImageOutputFormat,
+} from "@/lib/image-output";
 
 type ImageComposerProps = {
   prompt: string;
@@ -21,6 +26,10 @@ type ImageComposerProps = {
   imageHeight: string;
   imageQuality: string;
   outputFormat: ImageOutputFormat;
+  gifDraft: GifDraft;
+  background?: ImageBackground;
+  complexity?: ImageComplexity;
+  compressionDraft: string;
   imageModel: ImageModel;
   imageModels: ImageModel[];
   availableQuota: string;
@@ -35,6 +44,10 @@ type ImageComposerProps = {
   onImageHeightChange: (value: string) => void;
   onImageQualityChange: (value: string) => void;
   onOutputFormatChange: (value: ImageOutputFormat) => void;
+  onGifDraftChange: (value: GifDraft) => void;
+  onBackgroundChange: (value?: ImageBackground) => void;
+  onComplexityChange: (value?: ImageComplexity) => void;
+  onCompressionDraftChange: (value: string) => void;
   onImageModelChange: (value: ImageModel) => void;
   onSubmit: () => void | Promise<void>;
   onPickReferenceImage: () => void;
@@ -60,9 +73,65 @@ function getDraggedImageFiles(dataTransfer: DataTransfer) {
   return Array.from(dataTransfer.files || []).filter(isImageFile);
 }
 
-const aspectOptions = IMAGE_SIZE_PRESETS.map((preset) => ({ ...preset,
-  icon: preset.ratio === "auto" ? null : preset.width === preset.height ? Square : Number(preset.width) > Number(preset.height) ? RectangleHorizontal : RectangleVertical,
-}));
+const outputFormatLabels: Record<ImageOutputFormat, string> = {
+  png: "PNG", jpeg: "JPEG", webp: "WebP", gif: "GIF", svg: "SVG",
+};
+
+function GifSettingsFields({ draft, onChange, error }: {
+  draft: GifDraft;
+  onChange: (value: GifDraft) => void;
+  error: string | null;
+}) {
+  return (
+    <fieldset className="grid gap-3">
+      <legend className="mb-2 text-sm font-medium text-stone-900">GIF 设置</legend>
+      <div className="grid gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-stone-700">
+          <span>帧尺寸</span>
+          <div className="flex gap-2">
+            {(["auto", "custom"] as const).map((mode) => (
+              <Button key={mode} type="button" variant="outline" size="sm"
+                aria-label={mode === "auto" ? "自动帧尺寸" : "自定义帧尺寸"}
+                aria-pressed={draft.sizeMode === mode}
+                className={cn("rounded-full", draft.sizeMode === mode && "border-stone-950")}
+                onClick={() => onChange({ ...draft, sizeMode: mode })}
+              >
+                {mode === "auto" ? "自动" : "自定义"}
+              </Button>
+            ))}
+          </div>
+        </div>
+        {draft.sizeMode === "custom" && (
+          <>
+            <div className="grid grid-cols-2 gap-2">
+              {([{ key: "width", label: "帧宽度（px）" }, { key: "height", label: "帧高度（px）" }] as const).map(({ key, label }) => (
+                <label key={key} className="grid gap-1 text-xs text-stone-700">
+                  <span>{label}</span>
+                  <Input type="number" inputMode="numeric" min={16} step={16} value={draft[key]}
+                    onChange={(event) => onChange({ ...draft, [key]: event.target.value })} />
+                </label>
+              ))}
+            </div>
+            <p className="text-xs text-stone-500">宽高须为 16 的正整数倍，总像素上限由模型和帧数决定。</p>
+          </>
+        )}
+      </div>
+      <div className="grid grid-cols-2 gap-2">
+        <label className="grid gap-1 text-xs text-stone-700">
+          <span>帧数 <span className="text-stone-500">2–16</span></span>
+          <Input type="number" inputMode="numeric" min={GIF_FRAME_COUNT.min} max={GIF_FRAME_COUNT.max} step={1}
+            value={draft.frameCount} onChange={(event) => onChange({ ...draft, frameCount: event.target.value })} />
+        </label>
+        <label className="grid gap-1 text-xs text-stone-700">
+          <span>每帧时长 <span className="text-stone-500">20–2000 毫秒</span></span>
+          <Input type="number" inputMode="numeric" min={GIF_FRAME_DURATION_MS.min} max={GIF_FRAME_DURATION_MS.max} step={1}
+            value={draft.frameDurationMs} onChange={(event) => onChange({ ...draft, frameDurationMs: event.target.value })} />
+        </label>
+      </div>
+      {error && <p role="alert" className="text-xs text-red-600">{error}</p>}
+    </fieldset>
+  );
+}
 
 export function ImageComposer({
   prompt,
@@ -72,6 +141,10 @@ export function ImageComposer({
   imageHeight,
   imageQuality,
   outputFormat,
+  gifDraft,
+  background,
+  complexity,
+  compressionDraft,
   imageModel,
   imageModels,
   availableQuota,
@@ -86,6 +159,10 @@ export function ImageComposer({
   onImageHeightChange,
   onImageQualityChange,
   onOutputFormatChange,
+  onGifDraftChange,
+  onBackgroundChange,
+  onComplexityChange,
+  onCompressionDraftChange,
   onImageModelChange,
   onSubmit,
   onPickReferenceImage,
@@ -107,12 +184,26 @@ export function ImageComposer({
     () => imageModels.map((model) => ({ value: model, label: model })),
     [imageModels],
   );
-  const sizeError = imageRatio === "auto" ? null : imageSizeError(`${imageWidth}x${imageHeight}`, outputFormat);
-  const experimental = outputFormat !== "gif" && imageRatio !== "auto" && isExperimentalSize(imageWidth, imageHeight);
+  const isGif = outputFormat === "gif";
+  const gifTiming = isGif ? parseGifTiming(gifDraft) : undefined;
+  const imageSize = isGif ? gifFrameSize(gifDraft) : imageRatio === "auto" ? "auto" : `${imageWidth}x${imageHeight}`;
+  const sizeError = imageSizeError(imageSize, outputFormat);
+  const gifError = isGif ? sizeError || (gifTiming ? null : GIF_TIMING_ERROR) : null;
+  const isGrok = isGrokImageModel(imageModel);
+  const experimental = !isGif && !isGrok && imageRatio !== "auto" && isExperimentalSize(imageWidth, imageHeight, imageModel);
+  const formats = imageOutputFormats(imageModel);
+  const aspectOptions = imageSizePresetsForModel(imageModel);
+  const showComplexity = supportsImageComplexity(imageModel);
+  const showBackground = supportsImageBackground(imageModel) && isEditableOutputFormat(outputFormat);
+  const showCompression = supportsOutputCompression(outputFormat);
+  const compressionError = showCompression && parseOutputCompression(compressionDraft) === undefined;
   const qualityOptions = getImageQualityOptions(imageModel);
   const qualityLabel = qualityOptions.find((option) => option.value === imageQuality)?.label || "自动";
-  const ratioLabel = imageRatio === "auto" ? "自动" : imageRatio === "custom" ? `${imageWidth}×${imageHeight}` : `${imageRatio}(${imageTier.toUpperCase()})`;
-  const imageSizeLabel = `${qualityLabel} · ${ratioLabel} · ${outputFormat === "png" ? "1 张" : outputFormat.toUpperCase()}`;
+  const ratioLabel = imageRatio === "auto" ? "自动" : imageRatio === "custom" ? `${imageWidth}×${imageHeight}` : isGrok ? imageRatio : `${imageRatio}(${imageTier.toUpperCase()})`;
+  const gifSizeLabel = gifDraft.sizeMode === "auto" ? "自动尺寸" : sizeError ? "自定义尺寸" : `${gifDraft.width}×${gifDraft.height}`;
+  const imageSizeLabel = isGif
+    ? ["GIF", gifSizeLabel, gifTiming && `${gifTiming.frameCount} 帧`].filter(Boolean).join(" · ")
+    : isGrok ? `${ratioLabel} · 1 张` : `${qualityLabel} · ${ratioLabel} · ${outputFormat === "png" ? "1 张" : outputFormatLabels[outputFormat]}`;
   const selectedModelLabel = modelOptions.find((option) => option.value === imageModel)?.label || imageModel;
 
   useEffect(() => {
@@ -332,12 +423,13 @@ export function ImageComposer({
                     {isSizeMenuOpen ? (
                       <div
                         ref={sizeMenuRef}
-                        className="fixed z-[80] max-h-[62dvh] overflow-y-auto rounded-[24px] border border-stone-200/70 bg-white p-4 shadow-[0_30px_90px_-34px_rgba(15,23,42,0.42)] sm:max-h-none sm:overflow-visible"
+                        className="fixed z-[80] overflow-y-auto rounded-[24px] border border-stone-200/70 bg-white p-4 shadow-[0_30px_90px_-34px_rgba(15,23,42,0.42)]"
                         style={{
                           top: sizeMenuPos.top,
                           left: sizeMenuPos.left,
                           transform: "translateY(-100%)",
                           width: "min(460px, calc(100vw - 2rem))",
+                          maxHeight: `min(72dvh, ${Math.max(0, sizeMenuPos.top - 12)}px)`,
                         }}
                       >
                         <h3 className="mb-3 text-base font-semibold text-stone-950">图像设置</h3>
@@ -349,7 +441,7 @@ export function ImageComposer({
                               onImageModelChange(value as ImageModel);
                             }}
                           >
-                            <SelectTrigger className="h-10 rounded-xl border-stone-200 bg-white text-sm shadow-none">
+                            <SelectTrigger aria-label="图片模型" className="h-10 rounded-xl border-stone-200 bg-white text-sm shadow-none">
                               <div className="flex min-w-0 items-center gap-2">
                                 <img
                                   src="/openai.svg"
@@ -379,11 +471,11 @@ export function ImageComposer({
                             </SelectContent>
                           </Select>
                         </div>
-                        {supportsImageOutputFormats(imageModel) && (
+                        {formats.length > 1 && (
                           <fieldset className="mb-3">
                             <legend className="mb-2 text-sm font-medium text-stone-900">输出格式</legend>
                             <div className="grid grid-cols-3 gap-2">
-                              {(["png", "gif", "svg"] as const).map((format) => (
+                              {formats.map((format) => (
                                 <Button
                                   key={format}
                                   type="button"
@@ -393,14 +485,14 @@ export function ImageComposer({
                                   className={cn("rounded-full", outputFormat === format && "border-stone-950")}
                                   onClick={() => onOutputFormatChange(format)}
                                 >
-                                  {format.toUpperCase()}
+                                  {outputFormatLabels[format]}
                                 </Button>
                               ))}
                             </div>
-                            {referenceImages.length > 0 && <p className="mt-1.5 text-xs text-stone-500">SVG 仅支持文生图。</p>}
+                            {formats.includes("svg") && referenceImages.length > 0 && <p className="mt-1.5 text-xs text-stone-500">SVG 仅支持文生图。</p>}
                           </fieldset>
                         )}
-                        <div className="mb-3">
+                        {qualityOptions.length > 1 && <div className="mb-3">
                           <div className="mb-2 text-sm font-medium text-stone-900">质量</div>
                           <div className={cn("grid gap-2", qualityOptions.length > 4 ? "grid-cols-3" : "grid-cols-4")}>
                             {qualityOptions.map((option) => {
@@ -420,8 +512,48 @@ export function ImageComposer({
                               );
                             })}
                           </div>
-                        </div>
-                        <div className="mb-3">
+                        </div>}
+                        {(showComplexity || showBackground || showCompression) && (
+                          <div className="mb-3 grid grid-cols-2 gap-2">
+                            {showComplexity && (
+                              <div className="grid gap-1">
+                                <span className="text-xs text-stone-700">复杂度</span>
+                                <Select value={complexity || "default"} onValueChange={(value) => onComplexityChange(parseImageComplexity(value))}>
+                                  <SelectTrigger aria-label="复杂度" className="w-full"><SelectValue /></SelectTrigger>
+                                  <SelectContent className="z-[120]">
+                                    <SelectItem value="default">默认（高）</SelectItem>
+                                    <SelectItem value="low">低</SelectItem>
+                                    <SelectItem value="medium">中</SelectItem>
+                                    <SelectItem value="high">高</SelectItem>
+                                  </SelectContent>
+                                </Select>
+                              </div>
+                            )}
+                            {showBackground && (
+                              <div className="grid gap-1">
+                                <span className="text-xs text-stone-700">背景</span>
+                                <Select value={background || "auto"} onValueChange={(value) => onBackgroundChange(parseImageBackground(value))}>
+                                  <SelectTrigger aria-label="背景" className="w-full"><SelectValue /></SelectTrigger>
+                                  <SelectContent className="z-[120]">
+                                    <SelectItem value="auto">自动</SelectItem>
+                                    <SelectItem value="opaque">不透明</SelectItem>
+                                    <SelectItem value="transparent" disabled={outputFormat === "jpeg"}>透明</SelectItem>
+                                  </SelectContent>
+                                </Select>
+                              </div>
+                            )}
+                            {showCompression && (
+                              <label className="grid gap-1 text-xs text-stone-700">
+                                <span>编码质量 <span className="text-stone-500">0–100</span></span>
+                                <Input type="number" inputMode="numeric" min={0} max={100} step={1} value={compressionDraft}
+                                  onChange={(event) => onCompressionDraftChange(event.target.value)} />
+                              </label>
+                            )}
+                            {compressionError && <p role="alert" className="col-span-2 text-xs text-red-600">编码质量须为 0–100 的整数</p>}
+                          </div>
+                        )}
+                        {isGif ? <GifSettingsFields draft={gifDraft} onChange={onGifDraftChange} error={gifError} /> : <>
+                        {!isGrok && <div className="mb-3">
                           <div className="mb-2 flex items-center gap-1.5 text-sm font-medium text-stone-900">
                             尺寸 <Info className="size-3.5 text-stone-400" />
                           </div>
@@ -452,17 +584,19 @@ export function ImageComposer({
                               />
                             </div>
                           </div>
-                        </div>
+                        </div>}
                         {sizeError && <p role="alert" className="mb-3 text-xs text-red-600">{sizeError}</p>}
                         {experimental && !sizeError && <p className="mb-3 text-xs text-amber-600">实验性尺寸：上游结果可能与目标不同，实际尺寸以出图为准。</p>}
-                        <div className="mb-3">
+                        {aspectOptions.length > 1 && <div className="mb-3">
                           <div className="mb-2 flex items-center gap-1.5 text-sm font-medium text-stone-900">
                             宽高比 <Info className="size-3.5 text-stone-400" />
                           </div>
                           <div className="grid grid-cols-4 gap-2 sm:grid-cols-5">
                             {aspectOptions.map((option) => {
-                              const active = option.ratio === imageRatio && option.tier === imageTier && option.width === imageWidth && option.height === imageHeight;
-                              const Icon = option.icon;
+                              const active = option.ratio === "auto" && imageRatio === "auto" ||
+                                (option.ratio === imageRatio && option.tier === imageTier && option.width === imageWidth && option.height === imageHeight);
+                              const Icon = option.ratio === "auto" ? null : option.width === option.height ? Square
+                                : Number(option.width) > Number(option.height) ? RectangleHorizontal : RectangleVertical;
                               return (
                                 <button
                                   key={`${option.ratio}-${option.tier}-${option.label}`}
@@ -490,10 +624,11 @@ export function ImageComposer({
                               );
                             })}
                           </div>
-                        </div>
+                        </div>}
                         <div className="border-t border-stone-100 pt-3">
                           <p className="text-sm text-stone-500">每次生成 1 张图片</p>
                         </div>
+                        </>}
                       </div>
                     ) : null}
                   </div>
@@ -503,7 +638,7 @@ export function ImageComposer({
                 <button
                   type="button"
                   onClick={() => void onSubmit()}
-                  disabled={!prompt.trim() || Boolean(sizeError)}
+                  disabled={!prompt.trim() || Boolean(sizeError || gifError || compressionError)}
                   className="inline-flex size-10 shrink-0 items-center justify-center rounded-full bg-stone-950 text-white transition hover:bg-stone-800 disabled:cursor-not-allowed disabled:bg-stone-300 sm:size-11"
                   aria-label={referenceImages.length > 0 ? "编辑图片" : "生成图片"}
                 >

@@ -1,3 +1,5 @@
+import { isGrokImageModel, supportsImageComplexity } from "./image-output";
+
 export const IMAGE_SIZE_PRESETS = [
   { ratio: "1:1", tier: "1k", width: "1024", height: "1024", label: "1:1" },
   { ratio: "2:3", tier: "1k", width: "1024", height: "1536", label: "2:3" },
@@ -16,16 +18,25 @@ export const IMAGE_SIZE_PRESETS = [
   { ratio: "auto", tier: "auto", width: "1024", height: "1024", label: "自动" },
 ];
 
+const grokRatios = new Set(["auto", "1:1", "2:3", "3:2", "9:16", "16:9"]);
+
+export function imageSizePresetsForModel(model: string) {
+  if (!isGrokImageModel(model)) return IMAGE_SIZE_PRESETS;
+  if (model.endsWith("-lite")) return IMAGE_SIZE_PRESETS.filter(({ ratio }) => ratio === "auto");
+  return IMAGE_SIZE_PRESETS.filter(({ ratio, tier }) => grokRatios.has(ratio) && (tier === "1k" || tier === "auto"));
+}
+
 export function imageSizeError(value: string, outputFormat?: string): string | null {
   if (value === "auto") return null;
+  if (outputFormat === "gif") {
+    const match = /^(\d{1,5})x(\d{1,5})$/.exec(value);
+    return match && [match[1], match[2]].every((edge) => Number(edge) > 0 && Number(edge) % 16 === 0)
+      ? null : "GIF 帧的宽高须为 16 的正整数倍";
+  }
   const match = /^(\d{1,4})x(\d{1,4})$/.exec(value);
   if (!match) return "尺寸必须是 auto 或 WIDTHxHEIGHT";
   const width = Number(match[1]);
   const height = Number(match[2]);
-  if (outputFormat === "gif") {
-    return Math.min(width, height) > 0 && width % 16 === 0 && height % 16 === 0
-      ? null : "GIF 帧的宽高须为 16 的正整数倍";
-  }
   if (Math.min(width, height) <= 0 || Math.max(width, height) > 3840 || width % 16 || height % 16) {
     return "宽高须为 16 的正整数倍，且不超过 3840 像素";
   }
@@ -34,8 +45,8 @@ export function imageSizeError(value: string, outputFormat?: string): string | n
   return null;
 }
 
-export function isExperimentalSize(width: string, height: string): boolean {
-  return Number(width) * Number(height) > 3686400;
+export function isExperimentalSize(width: string, height: string, model = ""): boolean {
+  return !supportsImageComplexity(model) && Number(width) * Number(height) > 3686400;
 }
 
 export type ImageProcessingMetadata = {

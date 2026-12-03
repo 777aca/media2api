@@ -29,7 +29,7 @@ _SECRET_KEYS = {
     "token", "accesstoken", "refreshtoken", "idtoken", "sessiontoken", "sessionkey",
     "credential", "credentials", "signature", "sig", "key",
 }
-_BINARY_KEYS = {"base64", "b64json", "base64images", "imagebase64", "imagedata", "b64"}
+_BINARY_KEYS = {"base64", "b64json", "base64images", "imagebase64", "imagedata", "b64", "markup"}
 _DATA_URI = re.compile(r"data:([^;,\s]+)?(?:;[^,\s]*)?,[^\s\"'<>)]*", re.IGNORECASE)
 _URL = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 

@@ -9,6 +9,7 @@ from math import gcd
 from typing import Any, Callable, Iterable, Iterator
 
 import tiktoken
+from PIL import Image
 
 from services.generation_context import GenerationContext, PreparedImageRequest, checkpoint, save_raw_images
 from services.account_service import account_service
@@ -16,7 +17,7 @@ from services.config import config
 from services.codex_text_service import CodexTextBackend
 from services.image_storage_service import image_storage_service
 from services.image_calibration import calibrate_image
-from services.image_output import validate_gif_size
+from services.image_output import CONVERTED_OUTPUT_FORMATS, NATIVE_OUTPUT_FORMATS, encode_raster_output, validate_gif_size
 from services.image_resolution import validate_image_size
 from services.model_service import ModelUnavailableError, model_catalog_service
 from services.openai_backend_api import ImageContentPolicyError, ImagePollTimeoutError, OpenAIBackendAPI
@@ -292,7 +293,7 @@ def format_image_result(
     created: int | None = None,
     message: str = "",
     *, requested_size: str | None = None, progress_callback: Callable[[str], None] | None = None,
-    max_images: int | None = None, output_format: str | None = None,
+    max_images: int | None = None, output_format: str | None = None, output_compression: int | None = None,
 ) -> dict[str, Any]:
     if max_images is not None:
         items = [item for item in items if str(item.get("b64_json") or "").strip()][:max_images]
@@ -303,7 +304,7 @@ def format_image_result(
         if not b64_json:
             continue
         revised_prompt = str(item.get("revised_prompt") or prompt).strip() or prompt
-        if output_format:
+        if output_format in NATIVE_OUTPUT_FORMATS:
             image_data = base64.b64decode(b64_json)
             output = {
                 "url": image_storage_service.save(image_data, base_url, output_format=output_format).url,
@@ -318,13 +319,20 @@ def format_image_result(
         if settings["enabled"] and requested_size not in {None, "auto", ""} and progress_callback:
             progress_callback("calibrating_image")
         calibrated = calibrate_image(base64.b64decode(b64_json), requested_size, settings)
-        output = {
-            "url": save_image_bytes(calibrated.data, base_url),
-            "revised_prompt": revised_prompt,
-            **calibrated.metadata,
-        }
+        image_data = calibrated.data
+        output = {"revised_prompt": revised_prompt, **calibrated.metadata}
+        if output_format in CONVERTED_OUTPUT_FORMATS:
+            try:
+                image_data, (width, height) = encode_raster_output(image_data, output_format, output_compression)
+            except (OSError, ValueError, Image.DecompressionBombError) as exc:
+                raise ImageGenerationError("结果图片无法转换为所选格式", code="invalid_upstream_image") from exc
+            output["url"] = image_storage_service.save(image_data, base_url, output_format=output_format).url
+            output["output_format"] = output_format
+            output["actual_size"] = f"{width}x{height}"
+        else:
+            output["url"] = save_image_bytes(image_data, base_url)
         if response_format == "b64_json":
-            output["b64_json"] = base64.b64encode(calibrated.data).decode("ascii")
+            output["b64_json"] = base64.b64encode(image_data).decode("ascii")
         data.append(output)
     result: dict[str, Any] = {"created": created or int(time.time()), "data": data}
     if message and not data:
@@ -351,15 +359,25 @@ class ConversationRequest:
     output_format: str | None = None
     frame_count: int | None = None
     frame_duration_ms: int | None = None
+    output_compression: int | None = None
+    background: str | None = None
+    complexity: str | None = None
+    markup: str | None = None
 
     def __post_init__(self) -> None:
         validator = validate_gif_size if self.output_format == "gif" else validate_image_size
         self.size = validator(self.size)
 
+    def needs_independent_image_api(self) -> bool:
+        return self.output_format in NATIVE_OUTPUT_FORMATS or bool(self.background or self.complexity or self.markup)
+
     def image_channel(self) -> str:
-        if self.output_format:
+        if self.needs_independent_image_api():
             return "codex_images"
         return "codex" if is_codex_image_model(self.model) else "web"
+
+    def result_format_options(self) -> dict:
+        return {"output_format": self.output_format, "output_compression": self.output_compression} if self.output_format else {}
 
 
 @dataclass
@@ -1091,6 +1109,7 @@ def stream_image_outputs(
             int(time.time()),
             requested_size=request.size, progress_callback=request.progress_callback,
             max_images=1,
+            **request.result_format_options(),
         )["data"]
         if data:
             yield ImageOutput(kind="result", model=request.model, index=index, total=total, data=data, conversation_id=conversation_id)
@@ -1190,6 +1209,7 @@ def stream_image_outputs(
                         int(time.time()),
                         requested_size=request.size, progress_callback=request.progress_callback,
                         max_images=1,
+                        **request.result_format_options(),
                     )["data"]
                     if data:
                         yield ImageOutput(kind="result", model=request.model, index=index, total=total, data=data, conversation_id=conversation_id)
@@ -1304,6 +1324,7 @@ def stream_image_outputs(
                     int(time.time()),
                     requested_size=request.size, progress_callback=request.progress_callback,
                     max_images=1,
+                    **request.result_format_options(),
                 )["data"]
                 if data:
                     yield ImageOutput(kind="result", model=request.model, index=index, total=total, data=data, conversation_id=conversation_id)
@@ -1366,6 +1387,7 @@ def stream_codex_image_outputs(
         int(time.time()),
         requested_size=request.size, progress_callback=request.progress_callback,
         max_images=1,
+        **request.result_format_options(),
     )["data"]
     if data:
         yield ImageOutput(kind="result", model=request.model, index=index, total=total, data=data)
@@ -1438,6 +1460,12 @@ def stream_image_outputs_with_pool(request: ConversationRequest) -> Iterator[Ima
     if not is_supported_image_model(request.model):
         raise ImageGenerationError("unsupported image model,supported models: " + ", ".join(sorted(IMAGE_MODELS)),
                                    status_code=400, error_type="invalid_request_error", code="unsupported_image_model")
+    qualities = {"", "auto", "low", "medium", "high"}
+    if is_web_image_model_25(request.model):
+        qualities.update(("xhigh", "max"))
+    if request.quality not in qualities:
+        raise ImageGenerationError("所选模型不支持此质量档位", status_code=400, error_type="invalid_request_error",
+                                   code="unsupported_image_quality", param="quality")
     context = request.generation_context
     if context is not None:
         if context.prepare_only:

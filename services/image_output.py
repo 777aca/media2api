@@ -1,38 +1,79 @@
 from __future__ import annotations
 
+from io import BytesIO
 import re
 from xml.etree import ElementTree
+
+from PIL import Image, ImageOps
 
 from services.generation_errors import GenerationRuntimeError
 from services.image_resolution import ImageSizeError, parse_dimensions
 
 
 FORMAT_MODELS = {"gpt-image-2.6-flare", "gpt-image-2.6-sunburst"}
-OUTPUT_FIELDS = ("output_format", "frame_count", "frame_duration_ms")
+BACKGROUND_MODELS = FORMAT_MODELS | {"gpt-image-2.5-flare", "gpt-image-2.5-sunburst"}
+INTEGER_OUTPUT_FIELDS = ("frame_count", "frame_duration_ms", "output_compression")
+OUTPUT_FIELDS = (*INTEGER_OUTPUT_FIELDS, "output_format", "background", "complexity")
 NATIVE_OUTPUT_FORMATS = {"gif": "image/gif", "svg": "image/svg+xml"}
+CONVERTED_OUTPUT_FORMATS = {"jpeg": "image/jpeg", "webp": "image/webp"}
 
 
 def parse_output_options(body: dict, *, edit: bool = False) -> dict:
     output_format = body.get("output_format")
-    options = {key: body[key] for key in OUTPUT_FIELDS[1:] if body.get(key) is not None}
-    if output_format not in (None, "png", "gif", "svg"):
-        raise GenerationRuntimeError("output_format 必须为 png、gif 或 svg", "invalid_output_format", 400)
-    if options and output_format != "gif":
-        raise GenerationRuntimeError("帧数和帧时长仅适用于 GIF", "invalid_image_frames", 400)
+    model = str(body.get("model") or "gpt-image-2").strip().lower()
+    options = {key: body[key] for key in OUTPUT_FIELDS if body.get(key) is not None}
+    if output_format not in (None, "png", *NATIVE_OUTPUT_FORMATS, *CONVERTED_OUTPUT_FORMATS):
+        raise GenerationRuntimeError("output_format 必须为 png、jpeg、webp、gif 或 svg", "invalid_output_format", 400)
     if output_format in (None, "png"):
-        return {}
-    if str(body.get("model") or "").strip().lower() not in FORMAT_MODELS:
-        raise GenerationRuntimeError("GIF 和 SVG 需使用 GPT Image 2.6 Flare 或 Sunburst", "unsupported_output_format", 400)
-    if body.get("stream"):
-        raise GenerationRuntimeError("GIF 和 SVG 需要关闭 stream", "unsupported_image_stream", 400)
+        options.pop("output_format", None)
+    if options.get("background") == "auto":
+        options.pop("background")
+    if model.removeprefix("web/").startswith("grok-") and options:
+        raise GenerationRuntimeError("Grok Web 使用上游原图，不能设置 GPT Image 输出参数", "unsupported_output_format", 400)
+    if any(name in options for name in ("frame_count", "frame_duration_ms")) and output_format != "gif":
+        raise GenerationRuntimeError("帧数和帧时长仅适用于 GIF", "invalid_image_frames", 400)
+    if output_format in NATIVE_OUTPUT_FORMATS:
+        if model not in FORMAT_MODELS:
+            raise GenerationRuntimeError("GIF 和 SVG 需使用 GPT Image 2.6 Flare 或 Sunburst", "unsupported_output_format", 400)
+        if body.get("stream"):
+            raise GenerationRuntimeError("GIF 和 SVG 需要关闭 stream", "unsupported_image_stream", 400)
     if edit and output_format == "svg":
         raise GenerationRuntimeError("SVG 仅支持文生图", "unsupported_output_format", 400)
     if output_format == "gif" and body.get("mask"):
         raise GenerationRuntimeError("GIF 编辑不支持 mask", "invalid_mask", 400)
+    compression = options.get("output_compression")
+    if compression is not None and (output_format not in CONVERTED_OUTPUT_FORMATS or type(compression) is not int or not 0 <= compression <= 100):
+        raise GenerationRuntimeError("output_compression 仅用于 JPEG 或 WebP，须为 0–100 的整数", "invalid_output_compression", 400)
+    background = options.get("background")
+    if background is not None:
+        if background not in ("opaque", "transparent") or model not in BACKGROUND_MODELS:
+            raise GenerationRuntimeError("背景需使用 GPT Image 2.5 或 2.6，取值为 auto、opaque 或 transparent", "invalid_background", 400)
+        if background == "transparent" and output_format not in (None, "png", "webp"):
+            raise GenerationRuntimeError("透明背景请选择 PNG 或 WebP", "invalid_background", 400)
+    complexity = options.get("complexity")
+    if complexity is not None and (model not in FORMAT_MODELS or complexity not in ("low", "medium", "high")):
+        raise GenerationRuntimeError("复杂度需使用 GPT Image 2.6，取值为 low、medium 或 high", "invalid_complexity", 400)
     for name, minimum, maximum in (("frame_count", 2, 16), ("frame_duration_ms", 20, 2000)):
         if name in options and (type(options[name]) is not int or not minimum <= options[name] <= maximum):
             raise GenerationRuntimeError(f"{name} 必须为 {minimum}–{maximum} 之间的整数", "invalid_image_frames", 400)
-    return {"output_format": output_format, **options}
+    return options
+
+
+def encode_raster_output(data: bytes, output_format: str, compression: int | None) -> tuple[bytes, tuple[int, int]]:
+    quality = 100 if compression is None else compression
+    with Image.open(BytesIO(data)) as source, ImageOps.exif_transpose(source) as image, BytesIO() as result:
+        has_alpha = "A" in image.getbands() or "transparency" in image.info
+        save_options = {"quality": quality}
+        if image.mode in {"RGB", "RGBA"} and image.info.get("icc_profile"):
+            save_options["icc_profile"] = image.info["icc_profile"]
+        with image.convert("RGBA" if has_alpha else "RGB") as pixels:
+            if output_format == "jpeg" and has_alpha:
+                with Image.new("RGB", pixels.size, "white") as opaque, pixels.getchannel("A") as alpha:
+                    opaque.paste(pixels, mask=alpha)
+                    opaque.save(result, format="JPEG", **save_options)
+            else:
+                pixels.save(result, format=output_format.upper(), **save_options)
+        return result.getvalue(), image.size
 
 
 def validate_gif_size(value: str | None) -> str | None:

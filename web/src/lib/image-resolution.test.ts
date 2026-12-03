@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { IMAGE_SIZE_PRESETS, imageSizeError, imageProcessingLabel, isExperimentalSize, parseImageProcessing } from "./image-resolution";
+import { IMAGE_SIZE_PRESETS, imageSizeError, imageSizePresetsForModel, imageProcessingLabel, isExperimentalSize, parseImageProcessing } from "./image-resolution";
 
 test("all presets meet official size constraints", () => {
   for (const preset of IMAGE_SIZE_PRESETS) assert.equal(imageSizeError(preset.ratio === "auto" ? "auto" : `${preset.width}x${preset.height}`), null, preset.label);
@@ -13,6 +13,11 @@ test("rejects invalid custom dimensions and accepts auto", () => {
   assert.equal(imageSizeError("auto"), null);
   assert.equal(isExperimentalSize("2560", "1440"), false);
   assert.equal(isExperimentalSize("3840", "2160"), true);
+  assert.equal(isExperimentalSize("3840", "2160", "gpt-image-2.6-sunburst"), false);
+  assert.equal(imageSizeError("640x480", "gif"), null);
+  assert.ok(imageSizeError("641x480", "gif"));
+  assert.deepEqual(imageSizePresetsForModel("grok-imagine-image-lite").map(({ ratio }) => ratio), ["auto"]);
+  assert.deepEqual(imageSizePresetsForModel("grok-imagine-image-2.0").map(({ ratio }) => ratio), ["1:1", "2:3", "3:2", "9:16", "16:9", "auto"]);
 });
 
 test("processing metadata validates unknown fields and preserves legacy labels", () => {

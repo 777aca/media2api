@@ -15,7 +15,7 @@ from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from starlette.datastructures import UploadFile
 
-from services.image_output import OUTPUT_FIELDS
+from services.image_output import INTEGER_OUTPUT_FIELDS, OUTPUT_FIELDS
 from services.proxy_service import proxy_settings
 from utils.helper import parse_image_count
 
@@ -29,8 +29,11 @@ MASK_REFERENCE_FIELDS = {"mask", "mask[]"}
 
 class ImageOutputRequest(BaseModel):
     output_format: str | None = None
-    frame_count: int | None = Field(default=None, strict=True)
-    frame_duration_ms: int | None = Field(default=None, strict=True)
+    frame_count: int | None = Field(default=None, strict=True, json_schema_extra={"minimum": 2, "maximum": 16})
+    frame_duration_ms: int | None = Field(default=None, strict=True, json_schema_extra={"minimum": 20, "maximum": 2000})
+    output_compression: int | None = Field(default=None, strict=True, json_schema_extra={"minimum": 0, "maximum": 100})
+    background: str | None = None
+    complexity: str | None = None
 
 
 def _clean(value: object, default: str = "") -> str:
@@ -182,11 +185,8 @@ def _json_mask_sources(body: dict[str, Any]) -> list[ImageSource]:
     return []
 
 
-async def parse_image_edit_request(request: Request) -> tuple[dict[str, Any], list[ImageSource], list[ImageSource]]:
-    """解析图片编辑请求：同时支持 multipart 上传和官方 JSON 图片 URL。
-    
-    返回 (payload, image_sources, mask_sources)
-    """
+async def parse_image_edit_request(request: Request) -> tuple[dict[str, Any], list[ImageSource], list[ImageSource], list[ImageSource]]:
+    """读取编辑参数、参考图、mask 和 markup，支持 multipart 或 JSON。"""
     content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if content_type == "application/json":
         try:
@@ -195,25 +195,29 @@ async def parse_image_edit_request(request: Request) -> tuple[dict[str, Any], li
             raise HTTPException(status_code=400, detail={"error": "invalid JSON body"}) from exc
         if not isinstance(body, dict):
             raise HTTPException(status_code=400, detail={"error": "JSON body must be an object"})
-        return _payload_from_fields(body), json_image_sources(body), _json_mask_sources(body)
+        markup = _sources_from_value(body["markup"]) if body.get("markup") is not None else []
+        return _payload_from_fields(body), json_image_sources(body), _json_mask_sources(body), markup
 
     form = await request.form()
     fields: dict[str, Any] = {}
     for key in ("client_task_ids", "client_task_id", "prompt", "model", "n", "size", "quality", "response_format", "stream", *OUTPUT_FIELDS):
         value = form.get(key)
         if isinstance(value, str):
-            if key in OUTPUT_FIELDS[1:] and value.isascii() and value.isdecimal() and len(value) <= 4:
+            if key in INTEGER_OUTPUT_FIELDS and value.isascii() and value.isdecimal() and len(value) <= 4:
                 fields[key] = int(value)
             else:
                 fields[key] = value
     sources: list[ImageSource] = []
     mask_sources: list[ImageSource] = []
+    markup_sources: list[ImageSource] = []
     for key, value in form.multi_items():
         if key in IMAGE_REFERENCE_FIELDS:
             sources.extend(_sources_from_value(value))
         elif key in MASK_REFERENCE_FIELDS:
             mask_sources.extend(_sources_from_value(value))
-    return _payload_from_fields(fields), sources, mask_sources
+        elif key == "markup":
+            markup_sources.extend(_sources_from_value(value))
+    return _payload_from_fields(fields), sources, mask_sources, markup_sources
 
 
 def _extension_from_mime(mime_type: str) -> str:

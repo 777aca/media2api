@@ -6,6 +6,7 @@ from typing import Any, Iterable, Iterator
 
 from fastapi import HTTPException
 
+from services.image_output import parse_output_options
 from services.protocol.chat_completion_cache import cache_key, chat_completion_cache, normalize_text_messages
 from services.protocol.conversation import (
     ConversationRequest,
@@ -241,7 +242,7 @@ def image_output_items(prompt: str, data: list[dict[str, Any]], item_id: str | N
                 "type": "image_generation_call",
                 "status": "completed",
                 "result": b64_json,
-                **{key: item[key] for key in ("requested_size", "source_size", "actual_size", "processing", "processing_status") if key in item},
+                **{key: item[key] for key in ("requested_size", "source_size", "actual_size", "processing", "processing_status", "output_format") if key in item},
                 "revised_prompt": str(item.get("revised_prompt") or prompt).strip() or prompt,
             })
     return output
@@ -437,14 +438,22 @@ def response_events(body: dict[str, Any]) -> Iterator[dict[str, Any]]:
         images = None
     input_image_tokens = count_image_content_tokens(_input_image_parts(body.get("input")), model)
     tool = response_image_tool(body)
+    image_model = str(tool.get("model") or model).strip()
+    if tool and not tool.get("model") and not is_supported_image_model(model) and not model.lower().startswith("gpt-image-"):
+        image_model = "gpt-image-2"
+    options = parse_output_options({**tool, "model": image_model, "stream": body.get("stream") and tool.get("output_format") != "gif"},
+                                   edit=bool(images))
+    if tool.get("output_format") in ("gif", "svg") and tool.get("partial_images") not in (None, 0):
+        raise HTTPException(status_code=400, detail={"error": "GIF 和 SVG 不支持 partial_images"})
     image_outputs = stream_image_outputs_with_pool(ConversationRequest(
         generation_context=body.get("_image_context"),
         prompt=prompt,
-        model=model,
+        model=image_model,
         size=tool.get("size"),
         quality=str(tool.get("quality") or "auto"),
         response_format="b64_json",
         images=images,
+        **options,
     ))
     yield from stream_image_response(image_outputs, prompt, model, input_image_tokens, tool.get("size"), str(tool.get("quality") or "auto"))
 

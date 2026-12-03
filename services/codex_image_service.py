@@ -6,7 +6,7 @@ import binascii
 from io import BytesIO
 import warnings
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from services.codex_client import codex_headers
 from services.generation_context import checkpoint
@@ -102,10 +102,31 @@ def _mask_data_uri(value: str, first_image: str) -> str:
     return f"data:image/png;base64,{base64.b64encode(data).decode('ascii')}"
 
 
+def _markup_data_uri(value: str, first_image: str) -> str:
+    try:
+        data, mime = _validated_image(value)
+        original, _ = _validated_image(first_image)
+        with Image.open(BytesIO(data)) as overlay, Image.open(BytesIO(original)) as reference:
+            if mime != "image/png" or any(image.width * image.height > 16_777_216 for image in (overlay, reference)):
+                raise ValueError("invalid markup")
+            with ImageOps.exif_transpose(overlay) as oriented_overlay, ImageOps.exif_transpose(reference) as oriented_reference:
+                if oriented_overlay.size != oriented_reference.size:
+                    raise ValueError("invalid markup dimensions")
+                with oriented_overlay.convert("RGBA") as pixels, pixels.getchannel("A") as alpha:
+                    if alpha.getextrema()[0] == 255:
+                        raise ValueError("markup has no transparent pixels")
+    except (CodexImageError, OSError, ValueError):
+        raise CodexImageError("markup 必须为含透明像素、与首张参考图尺寸相同的 PNG，单张最多 16777216 像素",
+                              status_code=400, code="invalid_markup", error_type="invalid_request_error") from None
+    return f"data:image/png;base64,{base64.b64encode(data).decode('ascii')}"
+
+
 def build_codex_image_request(*, model: str, prompt: str, images: list[str] | None = None,
                              mask: str | None = None, size: str | None = None,
                              quality: str = "auto", output_format: str = "png",
-                             frame_count: int | None = None, frame_duration_ms: int | None = None) -> tuple[str, dict[str, object]]:
+                             frame_count: int | None = None, frame_duration_ms: int | None = None,
+                             background: str | None = None, complexity: str | None = None,
+                             markup: str | None = None) -> tuple[str, dict[str, object]]:
     model = model.strip()
     if model not in all_web_image_models():
         raise CodexImageError("Unsupported image model. Use a model listed in the image model catalog.",
@@ -117,6 +138,10 @@ def build_codex_image_request(*, model: str, prompt: str, images: list[str] | No
         payload["frame_count"] = frame_count
     if frame_duration_ms is not None:
         payload["frame_duration_ms"] = frame_duration_ms
+    if background:
+        payload["background"] = background
+    if complexity:
+        payload["complexity"] = complexity
     if size:
         payload["size"] = size
     if quality:
@@ -127,6 +152,8 @@ def build_codex_image_request(*, model: str, prompt: str, images: list[str] | No
         payload["images"] = [{"image_url": _image_data_uri(image)} for image in images]
         if mask:
             payload["mask"] = {"image_url": _mask_data_uri(mask, images[0])}
+        if markup:
+            payload["markup"] = {"image_url": _markup_data_uri(markup, images[0])}
     elif mask:
         raise CodexImageError("A mask requires an image input.", status_code=400, code="invalid_mask", error_type="invalid_request_error")
     return path, payload
@@ -190,11 +217,14 @@ def parse_codex_image_response(payload: object, *, output_format: str = "png") -
 def generate_codex_image(backend: OpenAIBackendAPI, *, model: str, prompt: str,
                          images: list[str] | None = None, mask: str | None = None,
                          size: str | None = None, quality: str = "auto", output_format: str = "png",
-                         frame_count: int | None = None, frame_duration_ms: int | None = None) -> list[dict[str, str]]:
+                         frame_count: int | None = None, frame_duration_ms: int | None = None,
+                         background: str | None = None, complexity: str | None = None,
+                         markup: str | None = None) -> list[dict[str, str]]:
     """每次只生成一张；n / 账号并发 / 结算由既有图片池负责。"""
     path, payload = build_codex_image_request(
         model=model, prompt=prompt, images=images, mask=mask, size=size, quality=quality,
         output_format=output_format, frame_count=frame_count, frame_duration_ms=frame_duration_ms,
+        background=background, complexity=complexity, markup=markup,
     )
     if not backend.access_token:
         raise CodexImageError("An authenticated account is required for this image model.", code="model_unavailable")

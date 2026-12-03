@@ -3,7 +3,8 @@
 import localforage from "localforage";
 
 import { parseImageProcessing, type ImageProcessingMetadata } from "@/lib/image-resolution";
-import { parseImageOutputFormat, type ImageOutputFormat } from "@/lib/image-output";
+import { parseGifTiming, parseImageBackground, parseImageComplexity, parseImageOutputFormat, parseOutputCompression,
+  type ImageOutputFormat, type ImageOutputSettings } from "@/lib/image-output";
 
 import type { ImageModel } from "@/lib/api";
 
@@ -38,7 +39,7 @@ export type StoredImage = ImageProcessingMetadata & {
 
 export type ImageTurnStatus = "queued" | "generating" | "success" | "error";
 
-export type ImageTurn = {
+export type ImageTurn = ImageOutputSettings & {
   id: string;
   prompt: string;
   model: ImageModel;
@@ -49,7 +50,6 @@ export type ImageTurn = {
   ratio: string;
   tier: string;
   quality: string;
-  outputFormat?: ImageOutputFormat;
   images: StoredImage[];
   createdAt: string;
   status: ImageTurnStatus;
@@ -151,6 +151,7 @@ function getLegacyReferenceImages(source: Record<string, unknown>): StoredRefere
 
 function normalizeTurn(turn: ImageTurn & Record<string, unknown>): ImageTurn {
   const normalizedImages = Array.isArray(turn.images) ? turn.images.map(normalizeStoredImage) : [];
+  const outputFormat = parseImageOutputFormat(turn.outputFormat);
   const derivedStatus: ImageTurnStatus =
     normalizedImages.some((image) => image.status === "loading")
       ? "generating"
@@ -169,7 +170,11 @@ function normalizeTurn(turn: ImageTurn & Record<string, unknown>): ImageTurn {
     ratio: typeof turn.ratio === "string" && turn.ratio ? turn.ratio : "1:1",
     tier: typeof turn.tier === "string" && turn.tier ? turn.tier : "1k",
     quality: typeof turn.quality === "string" && turn.quality ? turn.quality : "auto",
-    outputFormat: parseImageOutputFormat(turn.outputFormat),
+    outputFormat,
+    gifTiming: outputFormat === "gif" ? parseGifTiming(turn.gifTiming) : undefined,
+    outputCompression: parseOutputCompression(turn.outputCompression),
+    complexity: parseImageComplexity(turn.complexity),
+    background: parseImageBackground(turn.background),
     images: normalizedImages,
     createdAt: String(turn.createdAt || new Date().toISOString()),
     status:

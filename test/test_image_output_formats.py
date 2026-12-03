@@ -19,6 +19,8 @@ from services.account_service import AccountService
 from services.codex_image_service import CodexImageError, parse_codex_image_response
 from services.config import config
 from services.generation_runtime import GenerationRuntime
+from services.image_calibration import CalibratedImage
+from services.image_output import encode_raster_output
 from services.image_storage_service import S3ImageClient, WebDAVClient
 from services.protocol import conversation
 from services.storage.json_storage import JSONStorageBackend
@@ -56,7 +58,7 @@ class ImageOutputAPITests(unittest.TestCase):
         self.png, self.gif = fixtures()
         def generate(_url, *, json, **_kwargs):
             response = mock.Mock(status_code=200)
-            data = self.gif if json["output_format"] == "gif" else SVG
+            data = {"gif": self.gif, "svg": SVG, "png": self.png}[json["output_format"]]
             response.json.return_value = {"data": [{"b64_json": base64.b64encode(data).decode()}]}
             return response
 
@@ -144,8 +146,79 @@ class ImageOutputAPITests(unittest.TestCase):
             self.assertEqual(response.status_code, 400, response.text)
         self.upstream.assert_not_called()
 
+    def test_raster_settings_reach_the_image_api_and_keep_the_requested_download_format(self):
+        self.calibrate.side_effect = None
+        self.calibrate.return_value = CalibratedImage(self.png, {})
+        response = self.client.post("/v1/images/generations", json={
+            "model": MODEL, "prompt": "A cutout icon", "background": "transparent",
+            "complexity": "medium", "output_format": "webp", "output_compression": 75,
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        sent = self.upstream.call_args.kwargs["json"]
+        self.assertEqual((sent["background"], sent["complexity"], sent["output_format"]), ("transparent", "medium", "png"))
+        item = response.json()["data"][0]
+        asset = self.client.get(urlsplit(item["url"]).path)
+        self.assertEqual((item["output_format"], asset.headers["content-type"]), ("webp", "image/webp"))
+        self.assertEqual(asset.content, base64.b64decode(item["b64_json"]))
+        with Image.open(BytesIO(asset.content)) as image:
+            self.assertEqual(image.format, "WEBP")
+
+    def test_invalid_advanced_settings_do_not_submit_upstream(self):
+        for options in ({"model": "gpt-image-2", "quality": "max"},
+                        {"model": "gpt-image-2.5-flare", "complexity": "low"},
+                        {"background": "transparent", "output_format": "jpeg"},
+                        {"output_format": "webp", "output_compression": 101},
+                        {"output_format": "png", "output_compression": 0}):
+            with self.subTest(options=options):
+                result = self.client.post("/v1/images/generations", json={"model": MODEL, "prompt": "draw", **options})
+                self.assertEqual(result.status_code, 400, result.text)
+        self.upstream.assert_not_called()
+
+    def test_multipart_markup_is_sent_as_a_separate_png_overlay(self):
+        self.calibrate.side_effect = None
+        self.calibrate.return_value = CalibratedImage(self.png, {})
+        layer = BytesIO()
+        with Image.new("RGBA", (64, 32)) as overlay:
+            overlay.putpixel((1, 1), (255, 0, 0, 255))
+            overlay.save(layer, format="PNG")
+        response = self.client.post("/v1/images/edits", data={
+            "model": "gpt-image-2.5-flare", "prompt": "Change the highlighted part",
+        }, files={
+            "image": ("reference.png", self.png, "image/png"),
+            "markup": ("overlay.png", layer.getvalue(), "image/png"),
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        sent = self.upstream.call_args.kwargs["json"]
+        self.assertEqual(sent["markup"]["image_url"], "data:image/png;base64," + base64.b64encode(layer.getvalue()).decode())
+        self.assertNotIn("mask", sent)
+
+    def test_responses_uses_image_tool_model_and_gif_settings(self):
+        response = self.client.post("/v1/responses", json={
+            "model": "gpt-6.2-astra", "input": "Animate a paper boat",
+            "tools": [{"type": "image_generation", "model": MODEL, "output_format": "gif", "frame_count": 2}],
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["output"][0]["output_format"], "gif")
+        self.assertEqual(self.upstream.call_args.kwargs["json"]["model"], MODEL)
+        self.assertEqual(self.upstream.call_args.kwargs["json"]["frame_count"], 2)
+
 
 class ImageOutputParsingTests(unittest.TestCase):
+    def test_raster_encoding_preserves_webp_alpha_and_flattens_jpeg_on_white(self):
+        output = BytesIO()
+        with Image.new("RGBA", (16, 16), (0, 0, 0, 0)) as image:
+            image.save(output, format="PNG")
+        for image_format in ("jpeg", "webp"):
+            with self.subTest(image_format=image_format):
+                data, dimensions = encode_raster_output(output.getvalue(), image_format, 90)
+                self.assertEqual(dimensions, (16, 16))
+                with Image.open(BytesIO(data)) as image:
+                    self.assertEqual(image.format, image_format.upper())
+                    if image_format == "jpeg":
+                        self.assertEqual(image.getpixel((0, 0)), (255, 255, 255))
+                    else:
+                        self.assertEqual(image.getchannel("A").getextrema(), (0, 0))
+
     def test_active_svg_and_mismatched_gif_bytes_are_rejected(self):
         images = (
             ("svg", SVG.replace(b"<rect", b"<script /><rect")),
