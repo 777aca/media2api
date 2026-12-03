@@ -1,4 +1,4 @@
-import { isGrokImageModel, supportsImageComplexity } from "./image-output";
+import { isGrokImageModel, isImageModel26 } from "./image-output";
 
 export const IMAGE_SIZE_PRESETS = [
   { ratio: "1:1", tier: "1k", width: "1024", height: "1024", label: "1:1" },
@@ -46,7 +46,7 @@ export function imageSizeError(value: string, outputFormat?: string): string | n
 }
 
 export function isExperimentalSize(width: string, height: string, model = ""): boolean {
-  return !supportsImageComplexity(model) && Number(width) * Number(height) > 3686400;
+  return !isImageModel26(model) && Number(width) * Number(height) > 3686400;
 }
 
 export type ImageProcessingMetadata = {

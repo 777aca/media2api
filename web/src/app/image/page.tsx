@@ -24,7 +24,6 @@ import {
   fetchImageTasks,
   type Account,
   type ImageModel,
-  type Model,
   type ImageTask,
 } from "@/lib/api";
 import { cancelImageTask, createImageTaskBatch, fetchImageQuota } from "@/lib/generation-runtime";
@@ -48,10 +47,10 @@ import {
 
 import { IMAGE_SIZE_PRESETS, imageSizeError, imageSizePresetsForModel, parseImageProcessing } from "@/lib/image-resolution";
 import {
-  DEFAULT_GIF_DRAFT, GIF_TIMING_ERROR, gifFrameSize, imageFormatFromSource, imageOutputFormats, imageOutputMime,
+  DEFAULT_GIF_DRAFT, GIF_TIMING_ERROR, gifFrameSize, imageCapabilities, imageFormatFromSource, imageOutputMime,
   isEditableOutputFormat, isGrokImageModel, parseGifTiming, parseImageOutputFormat, parseOutputCompression,
-  supportsImageBackground, supportsImageComplexity, supportsOutputCompression,
-  type GifDraft, type ImageBackground, type ImageComplexity, type ImageOutputFormat,
+  supportsOutputCompression,
+  type GifDraft, type ImageBackground, type ImageCapabilities, type ImageComplexity, type ImageOutputFormat,
 } from "@/lib/image-output";
 import { normalizeImageQuality } from "@/lib/image-quality";
 import { isAutomaticImageRecovery, imageRecoveryMessage } from "@/lib/image-recovery";
@@ -147,12 +146,6 @@ function dataUrlToFile(dataUrl: string, fileName: string, mimeType?: string) {
     bytes[index] = binary.charCodeAt(index);
   }
   return new File([bytes], fileName, { type: mimeType || matchedMimeType || "image/png" });
-}
-
-function filterImageModels(items: Model[]): ImageModel[] {
-  return items
-    .map((item) => String(item.id || "").trim())
-    .filter((id, index, list) => id.toLowerCase().includes("image") && list.indexOf(id) === index);
 }
 
 function normalizeStoredImageModel(value: string | null, availableModels: ImageModel[]): ImageModel {
@@ -485,6 +478,7 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
   const [imageModel, setImageModel] = useState<ImageModel>("gpt-image-2");
   const qualityForModel = normalizeImageQuality(imageModel, imageQuality);
   const [imageModels, setImageModels] = useState<ImageModel[]>(["gpt-image-2"]);
+  const [modelCapabilities, setModelCapabilities] = useState(new Map<ImageModel, ImageCapabilities>());
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [referenceImageFiles, setReferenceImageFiles] = useState<File[]>([]);
   const [referenceImages, setReferenceImages] = useState<StoredReferenceImage[]>([]);
@@ -493,11 +487,12 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
   const [preferredBackground, setPreferredBackground] = useState<ImageBackground>();
   const [preferredComplexity, setPreferredComplexity] = useState<ImageComplexity>();
   const [compressionDraft, setCompressionDraft] = useState("100");
-  const outputFormat = imageOutputFormats(imageModel).includes(preferredFormat) && !(preferredFormat === "svg" && referenceImages.length)
+  const capabilities = modelCapabilities.get(imageModel) ?? imageCapabilities(imageModel);
+  const outputFormat = capabilities.output_formats.includes(preferredFormat) && !(preferredFormat === "svg" && referenceImages.length)
     ? preferredFormat : "png";
-  const background = supportsImageBackground(imageModel) && isEditableOutputFormat(outputFormat) &&
+  const background = capabilities.background && isEditableOutputFormat(outputFormat) &&
     !(preferredBackground === "transparent" && outputFormat === "jpeg") ? preferredBackground : undefined;
-  const complexity = supportsImageComplexity(imageModel) ? preferredComplexity : undefined;
+  const complexity = capabilities.complexity ? preferredComplexity : undefined;
   const canSetCompression = supportsOutputCompression(outputFormat);
   const outputCompression = canSetCompression ? parseOutputCompression(compressionDraft) : undefined;
   const selectedRatio = isGrokImageModel(imageModel) && !imageSizePresetsForModel(imageModel).some(
@@ -714,12 +709,14 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
 
     const loadImageModels = async () => {
       try {
-        const data = await fetchModels();
-        const available = filterImageModels(Array.isArray(data.data) ? data.data : []);
+        const models = await fetchModels();
+        const optionsByModel = new Map(models.map(({ id, options }) => [id, imageCapabilities(id, options)]));
+        const available = [...optionsByModel.keys()];
         if (cancelled || available.length === 0) {
           return;
         }
         setImageModels(available);
+        setModelCapabilities(optionsByModel);
         const storedModel = typeof window !== "undefined" ? window.localStorage.getItem(IMAGE_MODEL_STORAGE_KEY) : null;
         setImageModel((current) => {
           if (available.includes(current)) {
@@ -1174,7 +1171,9 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
 
     setSelectedConversationId(conversationId);
     setImagePrompt(turn.prompt);
-    if (turn.outputFormat === "gif") {
+    const modelOptions = modelCapabilities.get(turn.model) ?? imageCapabilities(turn.model);
+    const formatAvailable = !turn.outputFormat || turn.outputFormat === "png" || modelOptions.output_formats.includes(turn.outputFormat);
+    if (turn.outputFormat === "gif" && formatAvailable) {
       const customSize = turn.size && turn.size !== "auto" ? parseImageSize(turn.size) : null;
       setGifDraft({
         ...DEFAULT_GIF_DRAFT,
@@ -1184,7 +1183,7 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
           frameDurationMs: String(turn.gifTiming.frameDurationMs),
         } : {}),
       });
-    } else {
+    } else if (turn.outputFormat !== "gif") {
       setImageRatio(turn.ratio);
       setImageTier(turn.tier);
       const parsedSize = parseImageSize(turn.size);
@@ -1192,7 +1191,7 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
       setImageHeight(parsedSize.height);
     }
     setImageQuality(normalizeImageQuality(turn.model, turn.quality));
-    setPreferredFormat(turn.outputFormat || "png");
+    setPreferredFormat(formatAvailable ? turn.outputFormat || "png" : "png");
     setPreferredBackground(turn.background);
     setPreferredComplexity(turn.complexity);
     setCompressionDraft(String(turn.outputCompression ?? 100));
@@ -1205,8 +1204,12 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
       fileInputRef.current.value = "";
     }
     textareaRef.current?.focus();
-    toast.success("已复用这条提示词配置");
-  }, []);
+    if (!formatAvailable || (turn.complexity && !modelOptions.complexity) || (turn.background && !modelOptions.background)) {
+      toast.info("已复用提示词和当前通道支持的设置，请确认输出配置。");
+    } else {
+      toast.success("已复用这条提示词配置");
+    }
+  }, [modelCapabilities]);
 
   const openLightbox = useCallback((images: ImageLightboxItem[], index: number) => {
     if (images.length === 0) {
@@ -1700,6 +1703,7 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
             compressionDraft={compressionDraft}
             imageModel={imageModel}
             imageModels={imageModels}
+            capabilities={capabilities}
             availableQuota={availableQuota}
             activeTaskCount={activeTaskCount}
             referenceImages={referenceImages}

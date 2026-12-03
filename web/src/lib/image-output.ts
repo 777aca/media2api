@@ -1,6 +1,12 @@
 export type ImageOutputFormat = "png" | "jpeg" | "webp" | "gif" | "svg";
 export type ImageComplexity = "low" | "medium" | "high";
 export type ImageBackground = "opaque" | "transparent";
+export type ImageCapabilities = {
+  channel: "web" | "openai_images" | "codex" | "grok_web";
+  output_formats: ImageOutputFormat[];
+  background: "prompt" | "parameter" | null;
+  complexity: boolean;
+};
 
 export const GIF_FRAME_COUNT = { min: 2, max: 16, defaultValue: 9 };
 export const GIF_FRAME_DURATION_MS = { min: 20, max: 2000, defaultValue: 200 };
@@ -49,12 +55,8 @@ export function parseGifTiming(value: unknown): GifTiming | undefined {
 
 export const GIF_TIMING_ERROR = `帧数须为 ${GIF_FRAME_COUNT.min}–${GIF_FRAME_COUNT.max} 的整数，每帧时长须为 ${GIF_FRAME_DURATION_MS.min}–${GIF_FRAME_DURATION_MS.max} 毫秒的整数`;
 
-export function supportsImageComplexity(model: string): boolean {
+export function isImageModel26(model: string): boolean {
   return /^gpt-image-2\.6-(flare|sunburst)$/i.test(model.trim());
-}
-
-export function supportsImageBackground(model: string): boolean {
-  return /^gpt-image-2\.[56]-(flare|sunburst)$/i.test(model.trim());
 }
 
 export function isGrokImageModel(model: string): boolean {
@@ -81,11 +83,25 @@ export function parseImageOutputFormat(value: unknown): ImageOutputFormat | unde
   return value === "png" || value === "jpeg" || value === "webp" || value === "gif" || value === "svg" ? value : undefined;
 }
 
-export function imageOutputFormats(model: string): ImageOutputFormat[] {
-  if (isGrokImageModel(model)) return ["png"];
-  const formats: ImageOutputFormat[] = ["png", "jpeg", "webp"];
-  if (supportsImageComplexity(model)) formats.push("gif", "svg");
-  return formats;
+export function imageCapabilities(model: string, value?: unknown): ImageCapabilities {
+  if (typeof value === "object" && value !== null && "channel" in value && "output_formats" in value &&
+      "background" in value && "complexity" in value && typeof value.complexity === "boolean" &&
+      (value.channel === "web" || value.channel === "codex" || value.channel === "grok_web" || value.channel === "openai_images") &&
+      (value.background === null || value.background === "prompt" || value.background === "parameter") && Array.isArray(value.output_formats)) {
+    return {
+      channel: value.channel,
+      output_formats: value.output_formats.map(parseImageOutputFormat).filter((format) => format !== undefined),
+      background: value.background,
+      complexity: value.complexity,
+    };
+  }
+  const grok = isGrokImageModel(model);
+  return {
+    channel: grok ? "grok_web" : model.endsWith("codex-gpt-image-2") ? "codex" : "web",
+    output_formats: grok ? [] : ["png", "jpeg", "webp"],
+    background: /^gpt-image-2\.[56]-(flare|sunburst)$/i.test(model.trim()) ? "prompt" : null,
+    complexity: false,
+  };
 }
 
 export function isEditableOutputFormat(format: ImageOutputFormat): boolean {

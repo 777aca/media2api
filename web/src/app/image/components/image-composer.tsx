@@ -12,10 +12,10 @@ import { cn } from "@/lib/utils";
 import { imageSizeError, imageSizePresetsForModel, isExperimentalSize } from "@/lib/image-resolution";
 import { getImageQualityOptions } from "@/lib/image-quality";
 import {
-  GIF_FRAME_COUNT, GIF_FRAME_DURATION_MS, GIF_TIMING_ERROR, gifFrameSize, imageOutputFormats,
-  isEditableOutputFormat, isGrokImageModel, parseGifTiming, parseImageBackground, parseImageComplexity,
-  parseOutputCompression, supportsImageBackground, supportsImageComplexity, supportsOutputCompression,
-  type GifDraft, type ImageBackground, type ImageComplexity, type ImageOutputFormat,
+  GIF_FRAME_COUNT, GIF_FRAME_DURATION_MS, GIF_TIMING_ERROR, gifFrameSize,
+  isEditableOutputFormat, isImageModel26, parseGifTiming, parseImageBackground, parseImageComplexity,
+  parseOutputCompression, supportsOutputCompression,
+  type GifDraft, type ImageBackground, type ImageCapabilities, type ImageComplexity, type ImageOutputFormat,
 } from "@/lib/image-output";
 
 type ImageComposerProps = {
@@ -32,6 +32,7 @@ type ImageComposerProps = {
   compressionDraft: string;
   imageModel: ImageModel;
   imageModels: ImageModel[];
+  capabilities: ImageCapabilities;
   availableQuota: string;
   activeTaskCount: number;
   referenceImages: Array<{ name: string; dataUrl: string }>;
@@ -75,6 +76,13 @@ function getDraggedImageFiles(dataTransfer: DataTransfer) {
 
 const outputFormatLabels: Record<ImageOutputFormat, string> = {
   png: "PNG", jpeg: "JPEG", webp: "WebP", gif: "GIF", svg: "SVG",
+};
+
+const imageChannelLabels: Record<ImageCapabilities["channel"], string> = {
+  web: "ChatGPT 网页对话",
+  openai_images: "官方 OpenAI Images API",
+  codex: "Codex 生图",
+  grok_web: "Grok 网页",
 };
 
 function GifSettingsFields({ draft, onChange, error }: {
@@ -147,6 +155,7 @@ export function ImageComposer({
   compressionDraft,
   imageModel,
   imageModels,
+  capabilities,
   availableQuota,
   activeTaskCount,
   referenceImages,
@@ -189,12 +198,13 @@ export function ImageComposer({
   const imageSize = isGif ? gifFrameSize(gifDraft) : imageRatio === "auto" ? "auto" : `${imageWidth}x${imageHeight}`;
   const sizeError = imageSizeError(imageSize, outputFormat);
   const gifError = isGif ? sizeError || (gifTiming ? null : GIF_TIMING_ERROR) : null;
-  const isGrok = isGrokImageModel(imageModel);
-  const experimental = !isGif && !isGrok && imageRatio !== "auto" && isExperimentalSize(imageWidth, imageHeight, imageModel);
-  const formats = imageOutputFormats(imageModel);
+  const isGrok = capabilities.channel === "grok_web";
+  const official = capabilities.channel === "openai_images";
+  const experimental = official && !isGif && imageRatio !== "auto" && isExperimentalSize(imageWidth, imageHeight, imageModel);
+  const formats = capabilities.output_formats;
   const aspectOptions = imageSizePresetsForModel(imageModel);
-  const showComplexity = supportsImageComplexity(imageModel);
-  const showBackground = supportsImageBackground(imageModel) && isEditableOutputFormat(outputFormat);
+  const showComplexity = capabilities.complexity;
+  const showBackground = Boolean(capabilities.background) && isEditableOutputFormat(outputFormat);
   const showCompression = supportsOutputCompression(outputFormat);
   const compressionError = showCompression && parseOutputCompression(compressionDraft) === undefined;
   const qualityOptions = getImageQualityOptions(imageModel);
@@ -407,6 +417,8 @@ export function ImageComposer({
                     <button
                       ref={sizeMenuBtnRef}
                       type="button"
+                      aria-label="图像设置"
+                      aria-expanded={isSizeMenuOpen}
                       className="inline-flex h-9 w-fit max-w-[calc(100vw-12rem)] items-center justify-between gap-2 rounded-full bg-stone-100 px-4 text-left text-xs font-semibold text-stone-900 sm:h-10 sm:max-w-none sm:text-sm"
                       onClick={() => {
                         if (!isSizeMenuOpen && sizeMenuBtnRef.current) {
@@ -470,6 +482,15 @@ export function ImageComposer({
                               ))}
                             </SelectContent>
                           </Select>
+                          <p className="mt-1.5 text-xs text-stone-600">{imageChannelLabels[capabilities.channel]}</p>
+                          {capabilities.channel === "web" && (
+                            <p className="mt-1 text-xs text-stone-500">
+                              尺寸、质量{capabilities.background === "prompt" && "和背景"}通过提示词传达。JPEG 和 WebP 由本项目编码。
+                            </p>
+                          )}
+                          {capabilities.channel === "web" && isImageModel26(imageModel) && (
+                            <p className="mt-1 text-xs text-stone-500">本项目的 GIF、SVG 和复杂度选项需要官方 Images API。</p>
+                          )}
                         </div>
                         {formats.length > 1 && (
                           <fieldset className="mb-3">
@@ -544,7 +565,7 @@ export function ImageComposer({
                             )}
                             {showCompression && (
                               <label className="grid gap-1 text-xs text-stone-700">
-                                <span>编码质量 <span className="text-stone-500">0–100</span></span>
+                                <span>本地编码质量 <span className="text-stone-500">0–100</span></span>
                                 <Input type="number" inputMode="numeric" min={0} max={100} step={1} value={compressionDraft}
                                   onChange={(event) => onCompressionDraftChange(event.target.value)} />
                               </label>

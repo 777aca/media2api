@@ -3,6 +3,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from services.account_service import account_service
+from services.config import config
+from services.image_output import BACKGROUND_MODELS, image_capabilities
 from utils.helper import CODEX_IMAGE_MODEL, all_web_image_models, is_supported_image_model, register_discovered_web_image_models
 
 
@@ -25,6 +27,8 @@ def _image_models(*, include_source: bool) -> tuple[list[dict[str, object]], int
     if accounts:
         dynamic_models.add("gpt-image-2")
         dynamic_models.update(all_web_image_models())
+    platform_models = BACKGROUND_MODELS if config.openai_image_api_key else set()
+    dynamic_models.update(platform_models)
     if codex_types & {"Plus", "Team", "Pro"}:
         dynamic_models.add(CODEX_IMAGE_MODEL)
     if "Plus" in codex_types:
@@ -46,18 +50,23 @@ def _image_models(*, include_source: bool) -> tuple[list[dict[str, object]], int
         }
         if include_source:
             item["source"] = "compatibility"
-            if model in all_web_image_models():
+            if model in platform_models:
+                item["entry_kind"] = "image_api"
+            elif model in all_web_image_models():
                 item["entry_kind"] = "web_image"
         data.append(item)
     return data, len(accounts)
 
 
-def list_models(*, force_refresh: bool = False) -> dict[str, object]:
+def list_models(*, force_refresh: bool = False, include_image_options: bool = False) -> dict[str, object]:
     """OpenAI 兼容的图片目录；每次读取本地账号，保留刷新参数兼容调用方。"""
     data, _ = _image_models(include_source=False)
     from services.providers.grok_catalog import catalog
     from services.providers.grok_store import get_store
     data.extend(catalog(get_store().accounts(), "image,image_edit"))
+    if include_image_options:
+        for item in data:
+            item["image_options"] = image_capabilities(str(item["id"]))
     return {"object": "list", "data": data}
 
 

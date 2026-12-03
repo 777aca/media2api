@@ -1,6 +1,6 @@
 import type { ImageProcessingMetadata } from "./image-resolution";
 import type { ImageOutputFormat } from "./image-output";
-import { parseModelCatalogResponse, type Model } from "@/lib/model-catalog";
+import { parseModelCatalogResponse } from "@/lib/model-catalog";
 
 export { parseModelCatalogResponse } from "@/lib/model-catalog";
 export type { Model, CatalogModel, ModelCatalogSync, ModelCatalogResponse } from "@/lib/model-catalog";
@@ -81,11 +81,6 @@ export type AccountTextImportPayload = AccountImportPayload | AccountCredentialI
 type AccountListResponse = {
   items: Account[];
   image_generation_total?: unknown;
-};
-
-type ModelListResponse = {
-  object: string;
-  data: Model[];
 };
 
 type AccountMutationResponse = {
@@ -372,7 +367,13 @@ export async function fetchAccounts() {
 }
 
 export async function fetchModels() {
-  return httpRequest<ModelListResponse>("/api/image-models");
+  const result = await httpRequest<unknown>("/api/image-models");
+  if (!result || typeof result !== "object" || !("data" in result) || !Array.isArray(result.data)) return [];
+  return result.data.flatMap((item: unknown) => {
+    if (!item || typeof item !== "object" || !("id" in item) || typeof item.id !== "string") return [];
+    const id = item.id.trim();
+    return id.toLowerCase().includes("image") ? [{ id, options: "image_options" in item ? item.image_options : undefined }] : [];
+  });
 }
 
 export async function fetchModelCatalog() {

@@ -3,14 +3,18 @@ from __future__ import annotations
 
 import base64
 import binascii
+from contextlib import closing
 from io import BytesIO
 import warnings
 
+from curl_cffi import CurlMime, requests
 from PIL import Image, ImageOps
 
 from services.codex_client import codex_headers
+from services.config import config
+from services.diagnostic_context import emit, upstream_request
 from services.generation_context import checkpoint
-from services.image_output import NATIVE_OUTPUT_FORMATS, validate_static_svg
+from services.image_output import NATIVE_OUTPUT_FORMATS, OPENAI_IMAGE_API_CHANNEL, validate_static_svg
 from services.openai_backend_api import OpenAIBackendAPI
 from utils.helper import all_web_image_models
 
@@ -159,12 +163,15 @@ def build_codex_image_request(*, model: str, prompt: str, images: list[str] | No
     return path, payload
 
 
-def _classify_upstream_error(status: int, payload: object) -> CodexImageError:
+def _classify_upstream_error(status: int, payload: object, *, platform: bool = False) -> CodexImageError:
     error = payload.get("error") if isinstance(payload, dict) else None
     code = error.get("code") if isinstance(error, dict) else None
     if status == 401 or (isinstance(code, str) and code in {"token_invalidated", "token_revoked", "invalid_token", "invalid_api_key"}):
+        if platform:
+            return CodexImageError("OpenAI 图片 API 密钥无效或已失效，请检查服务端配置。", status_code=401,
+                                   code="invalid_api_key", error_type="authentication_error")
         return CodexImageError("The upstream authentication token has been invalidated.", code="token_invalidated")
-    if status == 429 or (isinstance(code, str) and code in {"rate_limit_exceeded", "usage_limit_reached", "quota_exceeded"}):
+    if status == 429 or (isinstance(code, str) and code in {"rate_limit_exceeded", "usage_limit_reached", "quota_exceeded", "insufficient_quota"}):
         return CodexImageError("The selected account has reached the image model usage limit.", status_code=429,
                                code="upstream_rate_limit", error_type="rate_limit_error")
     if isinstance(code, str) and code in {"content_policy_violation", "moderation_blocked", "content_filter"}:
@@ -174,8 +181,12 @@ def _classify_upstream_error(status: int, payload: object) -> CodexImageError:
         return CodexImageError("上游明确拒绝了所选图片型号，当前账号无法使用该型号。", status_code=403,
                                code="model_permission_denied", error_type="permission_error")
     if status == 403 or code == "permission_denied":
-        status_hint = "（HTTP 403）" if status == 403 else ""
-        return CodexImageError(f"上游拒绝访问 Codex 独立图片接口{status_hint}。可改用 gpt-image-2 网页入口，或使用具备该接口权限的账号。",
+        channel = "OpenAI 图片 API" if platform else "Codex 独立图片接口"
+        status_hint = f"（HTTP {status}）" if status >= 400 else ""
+        remedy = ("请检查 OpenAI API 项目的模型权限和组织验证。"
+                  if platform else "此任务使用提交时的 Codex 通道。新任务使用此格式需配置 MEDIA2API_OPENAI_IMAGE_API_KEY。"
+                  "静态图也可使用 gpt-image-2 网页入口。")
+        return CodexImageError(f"上游拒绝访问{channel}{status_hint}。{remedy}",
                                status_code=403, code="upstream_access_denied", error_type="permission_error")
     if status == 404:
         return CodexImageError("上游图片接口不存在或未开放（HTTP 404），请检查图片通道。",
@@ -186,17 +197,17 @@ def _classify_upstream_error(status: int, payload: object) -> CodexImageError:
     return CodexImageError("The image model request failed upstream.", code=f"upstream_http_{status}" if status != 200 else "upstream_error")
 
 
-def _upstream_error(status: int, payload: object) -> CodexImageError:
-    error = _classify_upstream_error(status, payload)
+def _upstream_error(status: int, payload: object, *, platform: bool = False) -> CodexImageError:
+    error = _classify_upstream_error(status, payload, platform=platform)
     error.upstream_status = status
     return error
 
 
-def parse_codex_image_response(payload: object, *, output_format: str = "png") -> list[dict[str, str]]:
+def parse_codex_image_response(payload: object, *, output_format: str = "png", platform: bool = False) -> list[dict[str, str]]:
     if not isinstance(payload, dict):
         raise _invalid_output(output_format)
     if payload.get("error"):
-        raise _upstream_error(200, payload)
+        raise _upstream_error(200, payload, platform=platform)
     items = payload.get("data")
     if not isinstance(items, list):
         raise _invalid_output(output_format)
@@ -228,27 +239,60 @@ def generate_codex_image(backend: OpenAIBackendAPI, *, model: str, prompt: str,
     )
     if not backend.access_token:
         raise CodexImageError("An authenticated account is required for this image model.", code="model_unavailable")
+    upstream_request(payload["model"], "codex_images", backend.account, input_count=len(payload.get("images") or []))
+    return _request_image(backend.session.post, backend.base_url + path, output_format=output_format, json=payload,
+                          headers=codex_headers(backend.access_token, backend.account), timeout=(30, 1200))
+
+
+def _add_image_part(form: CurlMime, name: str, data_uri: str) -> None:
+    media_type, encoded = data_uri.removeprefix("data:").split(";base64,", 1)
+    form.addpart(name=name, filename=f"image.{media_type.removeprefix('image/')}",
+                 content_type=media_type, data=base64.b64decode(encoded))
+
+
+def generate_openai_image(*, output_format: str = "png", **options) -> list[dict[str, str]]:
+    key = config.openai_image_api_key
+    if not key:
+        raise CodexImageError("OpenAI 图片 API 密钥未配置，请设置 MEDIA2API_OPENAI_IMAGE_API_KEY。",
+                              status_code=503, code="openai_image_api_not_configured")
+    path, payload = build_codex_image_request(output_format=output_format, **options)
+    images = payload.pop("images", [])
+    from services.proxy_service import proxy_settings
+    kwargs = proxy_settings.build_session_kwargs(upstream=True)
+    kwargs.update(headers={"Authorization": f"Bearer {key}"}, allow_redirects=False, verify=True, timeout=(30, 1200))
+    url = "https://api.openai.com/v1" + path.removeprefix("/backend-api/codex")
+    upstream_request(payload["model"], OPENAI_IMAGE_API_CHANNEL, input_count=len(images))
+    if not images:
+        return _request_image(requests.post, url, output_format=output_format, platform=True, json=payload, **kwargs)
+    with closing(CurlMime()) as form:
+        for image in images:
+            _add_image_part(form, "image[]", image["image_url"])
+        for name, value in payload.items():
+            if name in {"mask", "markup"}:
+                _add_image_part(form, name, value["image_url"])
+            else:
+                form.addpart(name=name, data=str(value).encode("utf-8"))
+        return _request_image(requests.post, url, output_format=output_format, platform=True, multipart=form, **kwargs)
+
+
+def _request_image(post, url: str, *, output_format: str, platform: bool = False, **kwargs) -> list[dict[str, str]]:
     response = None
+    checkpoint("submitting")
     try:
-        from services.diagnostic_context import upstream_request
-        upstream_request(payload["model"], "codex", backend.account, input_count=len(payload.get("images") or []))
-        headers = codex_headers(backend.access_token, backend.account)
-        checkpoint("submitting")
-        response = backend.session.post(
-            backend.base_url + path, json=payload,
-            headers=headers, timeout=(30, 1200),
-        )
+        response = post(url, **kwargs)
         try:
             response_payload = response.json()
         except Exception:
             response_payload = None
         if not 200 <= response.status_code < 300:
-            raise _upstream_error(response.status_code, response_payload)
-        images_result = parse_codex_image_response(response_payload, output_format=output_format)
+            raise _upstream_error(response.status_code, response_payload, platform=platform)
+        images_result = parse_codex_image_response(response_payload, output_format=output_format, platform=platform)
         if len(images_result) != 1:
             raise CodexImageError("The image model returned an unexpected image count.", code="invalid_upstream_image_count")
         return images_result
-    except CodexImageError:
+    except CodexImageError as exc:
+        if exc.upstream_status is not None:
+            emit(upstream_status=exc.upstream_status)
         raise
     except Exception as exc:
         # 仅 DNS、TCP 连接及 TLS 握手失败确认尚未提交请求；读取超时不能自动重发。

@@ -60,6 +60,7 @@ def isolated_child(test_names: list[str]) -> int:
     sys.path.insert(0, str(root))
     # 模型目录与文本协议夹具使用确定的客户端版本，不触发 GitHub 版本发现。
     os.environ["MEDIA2API_CODEX_CLIENT_VERSION"] = "0.146.0"
+    os.environ.pop("MEDIA2API_OPENAI_IMAGE_API_KEY", None)
     attempted_requests: list[str] = []
     attempts_lock = threading.Lock()
     local_control = threading.local()

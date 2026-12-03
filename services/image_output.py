@@ -12,10 +12,64 @@ from services.image_resolution import ImageSizeError, parse_dimensions
 
 FORMAT_MODELS = {"gpt-image-2.6-flare", "gpt-image-2.6-sunburst"}
 BACKGROUND_MODELS = FORMAT_MODELS | {"gpt-image-2.5-flare", "gpt-image-2.5-sunburst"}
+OPENAI_IMAGE_API_CHANNEL = "openai_images"
 INTEGER_OUTPUT_FIELDS = ("frame_count", "frame_duration_ms", "output_compression")
 OUTPUT_FIELDS = (*INTEGER_OUTPUT_FIELDS, "output_format", "background", "complexity")
 NATIVE_OUTPUT_FORMATS = {"gif": "image/gif", "svg": "image/svg+xml"}
 CONVERTED_OUTPUT_FORMATS = {"jpeg": "image/jpeg", "webp": "image/webp"}
+
+
+def uses_openai_image_api(model: str) -> bool:
+    from services.config import config
+
+    return model.strip().lower() in BACKGROUND_MODELS and bool(config.openai_image_api_key)
+
+
+def image_channel_for_model(model: str) -> str:
+    from services.providers.grok_catalog import is_grok
+    from utils.helper import is_codex_image_model
+
+    if uses_openai_image_api(model):
+        return OPENAI_IMAGE_API_CHANNEL
+    if is_grok(model):
+        return "grok_web"
+    return "codex" if is_codex_image_model(model) else "web"
+
+
+def image_capabilities(model: str) -> dict:
+    channel = image_channel_for_model(model)
+    official = channel == OPENAI_IMAGE_API_CHANNEL
+    grok = channel == "grok_web"
+    native_settings = official or channel == "codex"
+    model = model.strip().lower()
+    advanced = official and model in FORMAT_MODELS
+    return {
+        "channel": channel,
+        "output_formats": [] if grok else ["png", *CONVERTED_OUTPUT_FORMATS, *(NATIVE_OUTPUT_FORMATS if advanced else ())],
+        "size": "parameter" if native_settings else "ratio" if grok else "prompt",
+        "quality": "parameter" if native_settings else None if grok else "prompt",
+        "background": ("parameter" if official else "prompt") if model in BACKGROUND_MODELS else None,
+        "complexity": advanced,
+        "markup": official,
+    }
+
+
+def validate_image_channel_options(channel: str, *, output_format: str | None, complexity: str | None,
+                                   markup: str | None) -> None:
+    if channel in (OPENAI_IMAGE_API_CHANNEL, "codex_images"):
+        return
+    unsupported = []
+    if output_format in NATIVE_OUTPUT_FORMATS:
+        unsupported.append(f"output_format={output_format}")
+    if complexity:
+        unsupported.append("complexity")
+    if markup:
+        unsupported.append("markup")
+    if unsupported:
+        raise GenerationRuntimeError(
+            f"当前通道不支持 {'、'.join(unsupported)}。此设置需启用官方 Images API。",
+            "image_option_requires_openai_api", 400,
+        )
 
 
 def parse_output_options(body: dict, *, edit: bool = False) -> dict:
@@ -63,7 +117,7 @@ def encode_raster_output(data: bytes, output_format: str, compression: int | Non
     quality = 100 if compression is None else compression
     with Image.open(BytesIO(data)) as source, ImageOps.exif_transpose(source) as image, BytesIO() as result:
         has_alpha = "A" in image.getbands() or "transparency" in image.info
-        save_options = {"quality": quality}
+        save_options = {"quality": quality} if output_format in CONVERTED_OUTPUT_FORMATS else {}
         if image.mode in {"RGB", "RGBA"} and image.info.get("icc_profile"):
             save_options["icc_profile"] = image.info["icc_profile"]
         with image.convert("RGBA" if has_alpha else "RGB") as pixels:
@@ -74,6 +128,14 @@ def encode_raster_output(data: bytes, output_format: str, compression: int | Non
             else:
                 pixels.save(result, format=output_format.upper(), **save_options)
         return result.getvalue(), image.size
+
+
+def has_transparent_pixels(data: bytes) -> bool:
+    with Image.open(BytesIO(data)) as image:
+        if not image.has_transparency_data:
+            return False
+        with image.convert("RGBA") as rgba, rgba.getchannel("A") as alpha:
+            return alpha.getextrema()[0] < 255
 
 
 def validate_gif_size(value: str | None) -> str | None:

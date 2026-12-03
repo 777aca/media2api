@@ -73,7 +73,7 @@ class ModelsApiTests(unittest.TestCase):
         response = self.client.get("/api/image-models", headers={"Authorization": "Bearer test-user-key"})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["data"][0]["id"], "gpt-image-2")
-        self.list_image_models.assert_called_once_with()
+        self.list_image_models.assert_called_once_with(include_image_options=True)
         self.list_models.assert_not_called()
 
     def test_unexpected_catalog_exception_is_redacted_at_http_boundary(self) -> None:

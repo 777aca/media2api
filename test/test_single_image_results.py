@@ -27,6 +27,7 @@ class SingleImageResultTests(unittest.TestCase):
         self.save = self.enterContext(mock.patch.object(conversation, "save_image_bytes", return_value="/images/first.png"))
         self.enterContext(mock.patch.object(conversation.config, "get_image_calibration_settings", return_value={"enabled": False}))
         self.backend = mock.Mock()
+        self.backend._last_image_input_file_ids = []
         self.urls = ["https://files.test/first.png", "https://files.test/second.png"]
         self.backend.resolve_conversation_image_urls.return_value = self.urls
         # Also enforce the limit if a downloader or saved checkpoint contains extras.

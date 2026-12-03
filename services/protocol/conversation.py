@@ -17,7 +17,15 @@ from services.config import config
 from services.codex_text_service import CodexTextBackend
 from services.image_storage_service import image_storage_service
 from services.image_calibration import calibrate_image
-from services.image_output import CONVERTED_OUTPUT_FORMATS, NATIVE_OUTPUT_FORMATS, encode_raster_output, validate_gif_size
+from services.image_output import (
+    CONVERTED_OUTPUT_FORMATS,
+    NATIVE_OUTPUT_FORMATS,
+    encode_raster_output,
+    has_transparent_pixels,
+    image_channel_for_model,
+    validate_gif_size,
+    validate_image_channel_options,
+)
 from services.image_resolution import validate_image_size
 from services.model_service import ModelUnavailableError, model_catalog_service
 from services.openai_backend_api import ImageContentPolicyError, ImagePollTimeoutError, OpenAIBackendAPI
@@ -25,7 +33,6 @@ from utils.helper import (
     IMAGE_MODELS,
     UpstreamHTTPError,
     extract_image_from_message_content,
-    is_codex_image_model,
     is_web_image_model_25,
     is_supported_image_model,
     split_image_model,
@@ -67,6 +74,12 @@ class ImageGenerationError(Exception):
         if self.account_email:
             error_dict["error"]["account_email"] = self.account_email
         return error_dict
+
+
+class TransparentBackgroundMissingError(ImageGenerationError):
+    def __init__(self) -> None:
+        super().__init__("上游返回的图片没有透明像素，无法交付透明背景。", code="transparent_background_missing")
+        self.submission_uncertain = False
 
 
 def public_image_error_message(message: str) -> str:
@@ -224,7 +237,7 @@ def assistant_history_messages(messages: list[dict[str, Any]]) -> list[str]:
     return [str(item.get("content") or "") for item in messages if item.get("role") == "assistant" and item.get("content")]
 
 
-def build_image_prompt(prompt: str, size: str | None, quality: str = "auto") -> str:
+def build_image_prompt(prompt: str, size: str | None, quality: str = "auto", background: str | None = None) -> str:
     hints = ["本次只生成 1 张图片（n=1），不要生成多张图片或多个候选版本。"]
     if size:
         size_hint = f"输出图片尺寸为 {size}。"
@@ -243,6 +256,10 @@ def build_image_prompt(prompt: str, size: str | None, quality: str = "auto") -> 
         hints.append(size_hint)
     if quality:
         hints.append(f"输出图片质量为 {quality}。")
+    if background == "transparent":
+        hints.append("请输出 PNG 透明背景，去除背景并保留真实 Alpha 透明通道，避免绘制棋盘格。")
+    elif background == "opaque":
+        hints.append("请使用完全不透明的背景。")
     return f"{prompt.strip()}\n\n{''.join(hints)}" if hints else prompt
 
 
@@ -294,20 +311,27 @@ def format_image_result(
     message: str = "",
     *, requested_size: str | None = None, progress_callback: Callable[[str], None] | None = None,
     max_images: int | None = None, output_format: str | None = None, output_compression: int | None = None,
+    require_transparency: bool = False,
 ) -> dict[str, Any]:
+    encoded_items = [(item, encoded) for item in items if (encoded := str(item.get("b64_json") or "").strip())]
     if max_images is not None:
-        items = [item for item in items if str(item.get("b64_json") or "").strip()][:max_images]
+        encoded_items = encoded_items[:max_images]
+        items = [item for item, _ in encoded_items]
+    verified_images = []
+    if require_transparency:
+        for _, encoded in encoded_items:
+            raw = base64.b64decode(encoded)
+            if not has_transparent_pixels(raw):
+                raise TransparentBackgroundMissingError()
+            verified_images.append(raw)
     save_raw_images(items)
     data: list[dict[str, Any]] = []
-    for item in items:
-        b64_json = str(item.get("b64_json") or "").strip()
-        if not b64_json:
-            continue
+    for index, (item, b64_json) in enumerate(encoded_items):
         revised_prompt = str(item.get("revised_prompt") or prompt).strip() or prompt
+        raw = verified_images[index] if require_transparency else base64.b64decode(b64_json)
         if output_format in NATIVE_OUTPUT_FORMATS:
-            image_data = base64.b64decode(b64_json)
             output = {
-                "url": image_storage_service.save(image_data, base_url, output_format=output_format).url,
+                "url": image_storage_service.save(raw, base_url, output_format=output_format).url,
                 "revised_prompt": revised_prompt,
                 "output_format": output_format,
             }
@@ -318,17 +342,23 @@ def format_image_result(
         settings = config.get_image_calibration_settings()
         if settings["enabled"] and requested_size not in {None, "auto", ""} and progress_callback:
             progress_callback("calibrating_image")
-        calibrated = calibrate_image(base64.b64decode(b64_json), requested_size, settings)
+        calibrated = calibrate_image(raw, requested_size, settings)
         image_data = calibrated.data
         output = {"revised_prompt": revised_prompt, **calibrated.metadata}
-        if output_format in CONVERTED_OUTPUT_FORMATS:
+        conversion = output_format if output_format in CONVERTED_OUTPUT_FORMATS else None
+        if require_transparency and conversion is None and not image_data.startswith(b"\x89PNG\r\n\x1a\n"):
+            conversion = "png"
+        if conversion:
             try:
-                image_data, (width, height) = encode_raster_output(image_data, output_format, output_compression)
+                image_data, (width, height) = encode_raster_output(image_data, conversion, output_compression)
             except (OSError, ValueError, Image.DecompressionBombError) as exc:
                 raise ImageGenerationError("结果图片无法转换为所选格式", code="invalid_upstream_image") from exc
-            output["url"] = image_storage_service.save(image_data, base_url, output_format=output_format).url
-            output["output_format"] = output_format
+            output["output_format"] = conversion
             output["actual_size"] = f"{width}x{height}"
+        if require_transparency and image_data is not raw and not has_transparent_pixels(image_data):
+            raise TransparentBackgroundMissingError()
+        if conversion in CONVERTED_OUTPUT_FORMATS:
+            output["url"] = image_storage_service.save(image_data, base_url, output_format=conversion).url
         else:
             output["url"] = save_image_bytes(image_data, base_url)
         if response_format == "b64_json":
@@ -368,16 +398,17 @@ class ConversationRequest:
         validator = validate_gif_size if self.output_format == "gif" else validate_image_size
         self.size = validator(self.size)
 
-    def needs_independent_image_api(self) -> bool:
-        return self.output_format in NATIVE_OUTPUT_FORMATS or bool(self.background or self.complexity or self.markup)
-
     def image_channel(self) -> str:
-        if self.needs_independent_image_api():
-            return "codex_images"
-        return "codex" if is_codex_image_model(self.model) else "web"
+        return image_channel_for_model(self.model)
+
+    def validate_image_channel(self, channel: str) -> None:
+        validate_image_channel_options(channel, output_format=self.output_format, complexity=self.complexity, markup=self.markup)
 
     def result_format_options(self) -> dict:
-        return {"output_format": self.output_format, "output_compression": self.output_compression} if self.output_format else {}
+        options = {"output_format": self.output_format, "output_compression": self.output_compression} if self.output_format else {}
+        if self.background == "transparent":
+            options["require_transparency"] = True
+        return options
 
 
 @dataclass
@@ -787,12 +818,13 @@ def conversation_events(
     size: str | None = None,
     quality: str = "auto",
     thinking_effort: str = "",
+    background: str | None = None,
 ) -> Iterator[dict[str, Any]]:
     normalized = normalize_messages(messages or ([{"role": "user", "content": prompt}] if prompt else []))
     image_model = is_supported_image_model(model)
     history_text = "" if image_model else assistant_history_text(normalized)
     history_messages = [] if image_model else assistant_history_messages(normalized)
-    final_prompt = prompt_with_global_system(build_image_prompt(prompt, size, quality)) if image_model else prompt
+    final_prompt = prompt_with_global_system(build_image_prompt(prompt, size, quality, background)) if image_model else prompt
     payloads = backend.stream_conversation(
         messages=normalized,
         model=model,
@@ -944,6 +976,7 @@ def stream_image_outputs(
             images=request.images or [],
             size=request.size,
             quality=request.quality,
+            background=request.background,
     ):
         last = event
         if event.get("type") == "conversation.delta":
@@ -1479,6 +1512,7 @@ def stream_image_outputs_with_pool(request: ConversationRequest) -> Iterator[Ima
     # Internal maintenance callers have no HTTP identity. All public protocols supply context.
     if is_grok(request.model):
         raise ImageGenerationError("Grok 图片生成需要用户身份", status_code=401)
+    request.validate_image_channel(request.image_channel())
     for index in range(1, request.n + 1):
         yield from _generate_single_image(request, index, request.n)
 

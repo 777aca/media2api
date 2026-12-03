@@ -27,6 +27,7 @@ function CopyValue({ value }: { value: unknown }) {
 }
 
 export function LogAccountLink({ detail }: { detail: Record<string, unknown> }) {
+  if (detail.channel === "openai_images") return <span className="text-muted-foreground">OpenAI API 项目</span>;
   const account = logText(detail.account_email, "") || logText(detail.account_id, "");
   return account ? <Link href={`/accounts/?q=${encodeURIComponent(account)}`} className="inline-flex max-w-full items-center gap-1 text-foreground hover:underline" title={account}><span className="truncate">{account}</span><ExternalLink className="size-3 shrink-0 text-muted-foreground" /></Link> : <span className="text-muted-foreground">未知</span>;
 }
@@ -81,7 +82,7 @@ export function LogDiagnostics({ item, onPreview }: { item: SystemLog; onPreview
         <div className="flex flex-wrap items-center justify-between gap-2"><span>{logNumber(row.attempt) === undefined ? `子任务 ${index + 1}` : `第 ${row.attempt} 次尝试`}</span><span className="text-muted-foreground">{durationText(row.duration_ms)}</span></div>
         <div className="flex flex-wrap gap-3"><LogAccountLink detail={row} /><span>{logLabel(phaseLabels, row.phase)}</span><span>{logLabel({ success: "成功", error: "失败", failed: "失败", queued: "排队", running: "执行中", cancelled: "已取消", uncertain: "结果待确认" }, row.status ?? row.outcome)}</span>{logNumber(row.retry_count) !== undefined && <span>重试：{logText(row.retry_count)}</span>}</div>
         {!!row.actual_model && <p className="break-all text-muted-foreground">执行模型：{logText(row.actual_model)}{row.actual_tool_model ? ` · 图片工具：${logText(row.actual_tool_model)}` : ""}</p>}
-        {!!(row.error_code || row.error_category) && <p className="break-all text-destructive">{logLabel(errorLabels, row.error_category)} · {logText(row.error_code)}</p>}
+        {!!(row.error_code || row.error_category) && <p className="break-all text-destructive">{logLabel(errorLabels, row.error_category)} · {logText(row.error_code)}{logNumber(row.upstream_status) !== undefined && ` · HTTP ${row.upstream_status}`}</p>}
         {row.image_child_id ? <p className="break-all font-mono text-muted-foreground">{logText(row.image_child_id)}</p> : null}
         {Array.isArray(row.attempted_accounts) && <p className="break-all text-muted-foreground">已尝试账号（不代表顺序）：{row.attempted_accounts.filter(v => typeof v === "string").join("、") || "未知"}</p>}
       </div>) : <p className="text-xs text-muted-foreground">未记录执行明细，无法还原账号切换过程。</p>}

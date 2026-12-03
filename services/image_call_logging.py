@@ -6,7 +6,7 @@ from collections.abc import Iterable
 
 DIAGNOSTIC_FIELDS = (
     "image_child_id", "channel", "error_category", "phase", "retry_count",
-    "recovery_status", "outcome", "error_code",
+    "recovery_status", "outcome", "error_code", "upstream_status",
     "recovery_attempts", "recovery_deadline",
 )
 

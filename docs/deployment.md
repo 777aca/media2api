@@ -96,6 +96,8 @@ http://localhost:3000/v1
 docker logs -f media2api
 ```
 
+如需使用官方 Images API，在部署环境或 Compose 的 `.env` 中设置 `MEDIA2API_OPENAI_IMAGE_API_KEY` 并重建应用容器。启用后，GPT Image 2.5 和 2.6 的 Flare、Sunburst 图片请求由该 OpenAI API 项目计费。 [图片通道说明](image-output-formats.md#官方-openai-images-api)
+
 停止：
 
 ```bash

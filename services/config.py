@@ -426,6 +426,10 @@ class ConfigStore:
         return _normalize_auth_key(os.getenv("MEDIA2API_AUTH_KEY") or self.data.get("auth-key"))
 
     @property
+    def openai_image_api_key(self) -> str:
+        return os.getenv("MEDIA2API_OPENAI_IMAGE_API_KEY", "").strip()
+
+    @property
     def accounts_file(self) -> Path:
         return DATA_DIR / "accounts.json"
 

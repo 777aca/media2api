@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 from io import BytesIO
+import os
 from pathlib import Path
 import tempfile
 import time
@@ -19,7 +20,9 @@ from services.account_service import AccountService
 from services.codex_image_service import CodexImageError, parse_codex_image_response
 from services.config import config
 from services.generation_runtime import GenerationRuntime
+from services.generation_context import checkpoint
 from services.image_calibration import CalibratedImage
+from services.image_call_logging import runtime_call_details
 from services.image_output import encode_raster_output
 from services.image_storage_service import S3ImageClient, WebDAVClient
 from services.protocol import conversation
@@ -39,6 +42,14 @@ def fixtures() -> tuple[bytes, bytes]:
     return png.getvalue(), gif.getvalue()
 
 
+def transparent_png(size=(64, 32)) -> bytes:
+    output = BytesIO()
+    with Image.new("RGBA", size) as image:
+        image.putpixel((1, 1), (255, 0, 0, 255))
+        image.save(output, format="PNG")
+    return output.getvalue()
+
+
 class ImageOutputAPITests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -51,19 +62,15 @@ class ImageOutputAPITests(unittest.TestCase):
         self.calibrate = self.enterContext(mock.patch.object(conversation, "calibrate_image", side_effect=AssertionError("must preserve original bytes")))
         accounts = AccountService(JSONStorageBackend(path / "accounts.json"))
         accounts.add_account_items([{"access_token": "synthetic", "type": "plus", "source_type": "codex", "status": "正常", "quota": 8}])
+        self.accounts = accounts
         backend = mock.Mock(base_url="https://chatgpt.example.test", access_token="synthetic", account={})
+        self.backend = backend
         self.enterContext(mock.patch.object(conversation, "OpenAIBackendAPI", return_value=backend))
         self.enterContext(mock.patch("services.codex_image_service.codex_headers", return_value={}))
         self.upstream = backend.session.post
         self.png, self.gif = fixtures()
-        def generate(_url, *, json, **_kwargs):
-            response = mock.Mock(status_code=200)
-            data = {"gif": self.gif, "svg": SVG, "png": self.png}[json["output_format"]]
-            response.json.return_value = {"data": [{"b64_json": base64.b64encode(data).decode()}]}
-            return response
-
-        self.upstream.side_effect = generate
         runtime = GenerationRuntime(path, account_pool=accounts)
+        self.runtime = runtime
         self.enterContext(mock.patch("services.generation_runtime._runtime", runtime))
         self.addCleanup(runtime.store.close)
         self.addCleanup(runtime.stop)
@@ -75,14 +82,187 @@ class ImageOutputAPITests(unittest.TestCase):
         self.client = TestClient(app, headers={"Authorization": f"Bearer {config.auth_key}"})
         self.addCleanup(self.client.close)
 
+    def _mock_official_image(self, data: bytes):
+        self.enterContext(mock.patch.dict(os.environ, {"MEDIA2API_OPENAI_IMAGE_API_KEY": "synthetic-platform-key"}))
+        accepted = mock.Mock(status_code=200)
+        accepted.json.return_value = {"data": [{"b64_json": base64.b64encode(data).decode()}]}
+        return self.enterContext(mock.patch("services.codex_image_service.requests.post", return_value=accepted))
+
+    def _mock_web_result(self, data: bytes) -> None:
+        self.backend.resolve_conversation_image_urls.return_value = ["https://chatgpt.example.test/result"]
+        self.backend.download_image_bytes.return_value = [data]
+        self.backend._last_image_input_file_ids = []
+        self.backend.stream_conversation.side_effect = lambda **_options: checkpoint("submitting") or []
+        self.enterContext(mock.patch.object(conversation, "iter_conversation_payloads", return_value=[
+            {"type": "conversation.done", "conversation_id": "synthetic-web", "file_ids": ["file-first"], "turn_use_case": "image gen"},
+        ]))
+
+    def test_transparent_webp_uses_web_prompt_and_preserves_real_alpha(self):
+        data = transparent_png((1024, 1024))
+        self._mock_web_result(data)
+        self.calibrate.side_effect = lambda raw, *_args: CalibratedImage(raw, {})
+        response = self.client.post("/v1/images/generations", json={
+            "model": "gpt-image-2.6-sunburst", "prompt": "一只猫", "background": "transparent",
+            "output_format": "webp", "output_compression": 100, "quality": "max",
+            "size": "1024x1024", "response_format": "url",
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.upstream.assert_not_called()
+        request = self.backend.stream_conversation.call_args.kwargs
+        self.assertEqual(request["model"], "gpt-image-2.6-sunburst")
+        self.assertIn("Alpha 透明通道", request["prompt"])
+        self.assertIn("max", request["prompt"])
+        item = response.json()["data"][0]
+        asset = self.client.get(urlsplit(item["url"]).path)
+        self.assertEqual(asset.headers["content-type"], "image/webp")
+        with Image.open(BytesIO(asset.content)) as image:
+            self.assertEqual((image.format, image.size), ("WEBP", (1024, 1024)))
+            self.assertEqual(image.getchannel("A").getextrema(), (0, 255))
+        details = runtime_call_details(response.headers["x-image-task-id"], "admin", store=self.runtime.store)
+        self.assertEqual(details["channel"], "web")
+
+    def test_opaque_web_result_fails_transparent_request_without_resubmission(self):
+        self._mock_web_result(self.png)
+        response = self.client.post("/v1/images/generations", json={
+            "model": MODEL, "prompt": "A cutout icon", "background": "transparent", "output_format": "webp",
+        })
+        self.assertEqual(response.status_code, 502, response.text)
+        self.assertEqual(response.json()["error"]["code"], "transparent_background_missing")
+        self.backend.stream_conversation.assert_called_once()
+        self.calibrate.assert_not_called()
+        self.upstream.assert_not_called()
+        details = runtime_call_details(response.headers["x-image-task-id"], "admin", store=self.runtime.store)
+        self.assertEqual(details["outcome"], "error")
+        self.assertEqual(details["error_category"], "invalid_result")
+
+    def test_transparent_web_result_is_encoded_as_png_when_no_output_format_is_given(self):
+        source, _ = encode_raster_output(transparent_png(), "webp", 100)
+        self._mock_web_result(source)
+        self.calibrate.side_effect = lambda raw, *_args: CalibratedImage(raw, {})
+        response = self.client.post("/v1/images/generations", json={
+            "model": MODEL, "prompt": "A cutout icon", "background": "transparent",
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        item = response.json()["data"][0]
+        self.assertTrue(urlsplit(item["url"]).path.endswith(".png"))
+        with Image.open(BytesIO(base64.b64decode(item["b64_json"]))) as image:
+            self.assertEqual(image.format, "PNG")
+            self.assertEqual(image.getchannel("A").getextrema(), (0, 255))
+
+    def test_codex_svg_rejections_record_each_upstream_status(self):
+        # Emulate a job stored with the legacy channel before the routing change.
+        self.enterContext(mock.patch.object(conversation.ConversationRequest, "image_channel", return_value="codex_images"))
+        self.accounts.add_account_items([
+            {"access_token": f"synthetic-{index}", "type": "plus", "source_type": "codex", "status": "正常", "quota": 8}
+            for index in (2, 3)
+        ])
+        rejected = mock.Mock(status_code=403)
+        rejected.json.return_value = {"detail": "private upstream rejection body"}
+        self.upstream.return_value = rejected
+        response = self.client.post("/v1/images/generations", json={
+            "model": "gpt-image-2.6-sunburst", "prompt": "一只猫", "output_format": "svg",
+            "complexity": "high", "quality": "max", "size": "1024x1024", "response_format": "url",
+        })
+        self.assertEqual(response.status_code, 403, response.text)
+        self.assertIn("HTTP 403", response.json()["error"]["message"])
+        self.assertNotIn("private upstream", response.text)
+        details = runtime_call_details(response.headers["x-image-task-id"], "admin", store=self.runtime.store)
+        self.assertEqual(details["channel"], "codex_images")
+        self.assertEqual(details["phase"], "rejected")
+        self.assertEqual(details["upstream_status"], 403)
+        self.assertEqual([attempt["upstream_status"] for attempt in details["attempts"]], [403, 403, 403])
+        self.assertEqual(self.upstream.call_count, 3)
+
+    def test_official_image_key_uses_openai_svg_without_acquiring_codex_account(self):
+        self.enterContext(mock.patch.object(self.accounts, "try_acquire_image_token", side_effect=AssertionError("Codex account was used")))
+        post = self._mock_official_image(SVG)
+        response = self.client.post("/v1/images/generations", json={
+            "model": "gpt-image-2.6-sunburst", "prompt": "一只猫", "output_format": "svg",
+            "complexity": "high", "quality": "max", "size": "1024x1024", "response_format": "url",
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["data"][0]["output_format"], "svg")
+        self.assertEqual(post.call_args.args, ("https://api.openai.com/v1/images/generations",))
+        self.assertEqual(post.call_args.kwargs["headers"], {"Authorization": "Bearer synthetic-platform-key"})
+        self.assertTrue(post.call_args.kwargs["verify"])
+        self.assertFalse(post.call_args.kwargs["allow_redirects"])
+        self.assertEqual(post.call_args.kwargs["json"]["quality"], "max")
+        self.assertEqual(post.call_args.kwargs["json"]["complexity"], "high")
+        self.assertEqual(post.call_args.kwargs["json"]["output_format"], "svg")
+        details = runtime_call_details(response.headers["x-image-task-id"], "admin", store=self.runtime.store)
+        self.assertEqual(details["channel"], "openai_images")
+        self.assertNotIn("synthetic-platform-key", str(details))
+        with mock.patch("services.protocol.openai_v1_models.account_service.list_accounts", return_value=[]):
+            models = {model["id"]: model["image_options"] for model in self.client.get("/api/image-models").json()["data"]}
+        self.assertEqual(models["gpt-image-2.6-sunburst"], {
+            "channel": "openai_images", "output_formats": ["png", "jpeg", "webp", "gif", "svg"],
+            "size": "parameter", "quality": "parameter", "background": "parameter", "complexity": True, "markup": True,
+        })
+        self.assertEqual(models["gpt-image-2.5-flare"]["output_formats"], ["png", "jpeg", "webp"])
+        self.assertFalse(models["gpt-image-2.5-flare"]["complexity"])
+        self.upstream.assert_not_called()
+
+    def test_web_catalog_and_requests_distinguish_unavailable_image_options(self):
+        with mock.patch("services.protocol.openai_v1_models.account_service.list_accounts", return_value=self.accounts.list_accounts()):
+            models = {model["id"]: model["image_options"] for model in self.client.get("/api/image-models").json()["data"]}
+        self.assertEqual(models[MODEL], {
+            "channel": "web", "output_formats": ["png", "jpeg", "webp"], "size": "prompt", "quality": "prompt",
+            "background": "prompt", "complexity": False, "markup": False,
+        })
+        self.assertEqual(models["codex-gpt-image-2"]["size"], "parameter")
+        self.assertEqual(models["codex-gpt-image-2"]["quality"], "parameter")
+        base = {"model": MODEL, "prompt": "Draw a cat"}
+        for options in ({"output_format": "svg"}, {"output_format": "gif", "frame_count": 2}, {"complexity": "medium"}):
+            with self.subTest(options=options):
+                response = self.client.post("/v1/images/generations", json={**base, **options})
+                self.assertEqual(response.status_code, 400, response.text)
+                self.assertEqual(response.json()["error"]["code"], "image_option_requires_openai_api")
+                self.assertNotIn("x-image-task-id", response.headers)
+        response = self.client.post("/api/image-tasks/edits", data={**base, "client_task_id": "web-markup"}, files={
+            "image": ("reference.png", self.png, "image/png"),
+            "markup": ("markup.png", transparent_png(), "image/png"),
+        })
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertIn("markup", response.text)
+        self.upstream.assert_not_called()
+        self.backend.stream_conversation.assert_not_called()
+
+    def test_official_image_denial_is_terminal_and_does_not_switch_provider(self):
+        self.enterContext(mock.patch.dict(os.environ, {"MEDIA2API_OPENAI_IMAGE_API_KEY": "synthetic-platform-key"}))
+        rejected = mock.Mock(status_code=403)
+        rejected.json.return_value = {"error": {"code": "permission_denied", "message": "private upstream body"}}
+        post = self.enterContext(mock.patch("services.codex_image_service.requests.post", return_value=rejected))
+        response = self.client.post("/v1/images/generations", json={"model": MODEL, "prompt": "Draw an icon", "output_format": "svg"})
+        self.assertEqual(response.status_code, 403, response.text)
+        self.assertIn("组织验证", response.text)
+        self.assertNotIn("private upstream body", response.text)
+        details = runtime_call_details(response.headers["x-image-task-id"], "admin", store=self.runtime.store)
+        self.assertEqual((details["channel"], details["phase"], details["upstream_status"]), ("openai_images", "rejected", 403))
+        post.assert_called_once()
+        self.upstream.assert_not_called()
+
+    def test_official_image_edits_send_gif_options_and_reference_in_multipart(self):
+        post = self._mock_official_image(self.gif)
+        form = self.enterContext(mock.patch("services.codex_image_service.CurlMime")).return_value
+        response = self.client.post("/v1/images/edits", data={
+            "model": MODEL, "prompt": "Make it move", "output_format": "gif", "frame_count": "2",
+        }, files={"image": ("reference.png", self.png, "image/png")})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(post.call_args.args, ("https://api.openai.com/v1/images/edits",))
+        self.assertIs(post.call_args.kwargs["multipart"], form)
+        form.addpart.assert_any_call(name="image[]", filename="image.png", content_type="image/png", data=self.png)
+        form.addpart.assert_any_call(name="frame_count", data=b"2")
+        self.upstream.assert_not_called()
+
     def test_gif_generation_survives_calibration_and_round_trips_by_url_and_base64(self):
+        post = self._mock_official_image(self.gif)
         response = self.client.post("/v1/images/generations", json={
             "model": MODEL, "prompt": "A looping illustration", "size": "64x32",
             "output_format": "gif", "frame_count": 2, "frame_duration_ms": 120,
         })
         self.assertEqual(response.status_code, 200, response.text)
         output = response.json()["data"][0]
-        request = self.upstream.call_args.kwargs["json"]
+        request = post.call_args.kwargs["json"]
         self.assertEqual((request["output_format"], request["size"], request["frame_count"], request["frame_duration_ms"]),
                          ("gif", "64x32", 2, 120))
         self.assertEqual(output["output_format"], "gif")
@@ -96,6 +276,7 @@ class ImageOutputAPITests(unittest.TestCase):
         self.calibrate.assert_not_called()
 
     def test_svg_only_generation_and_original_mime_for_preview_and_download(self):
+        self._mock_official_image(SVG)
         response = self.client.post("/v1/images/generations", json={
             "model": MODEL, "prompt": "An icon", "output_format": "svg", "response_format": "url",
         })
@@ -114,6 +295,8 @@ class ImageOutputAPITests(unittest.TestCase):
         self.calibrate.assert_not_called()
 
     def test_multipart_gif_reference_is_sent_by_the_durable_image_task(self):
+        post = self._mock_official_image(self.gif)
+        form = self.enterContext(mock.patch("services.codex_image_service.CurlMime")).return_value
         response = self.client.post("/api/image-tasks/edits", data={
             "client_task_id": "gif-task", "model": MODEL, "prompt": "Make it move",
             "output_format": "gif", "frame_count": "2",
@@ -128,10 +311,9 @@ class ImageOutputAPITests(unittest.TestCase):
             time.sleep(.02)
         self.assertEqual(item["status"], "success", item)
         self.assertEqual(item["data"][0]["output_format"], "gif")
-        self.assertTrue(self.upstream.call_args.args[0].endswith("/codex/images/edits"))
-        payload = self.upstream.call_args.kwargs["json"]
-        self.assertEqual(payload["frame_count"], 2)
-        self.assertEqual(payload["images"][0]["image_url"], "data:image/png;base64," + base64.b64encode(self.png).decode())
+        self.assertEqual(post.call_args.args[0], "https://api.openai.com/v1/images/edits")
+        form.addpart.assert_any_call(name="frame_count", data=b"2")
+        form.addpart.assert_any_call(name="image[]", filename="image.png", content_type="image/png", data=self.png)
 
     def test_invalid_combinations_are_rejected_before_upstream_submission(self):
         base = {"model": MODEL, "prompt": "draw", "output_format": "gif"}
@@ -147,14 +329,15 @@ class ImageOutputAPITests(unittest.TestCase):
         self.upstream.assert_not_called()
 
     def test_raster_settings_reach_the_image_api_and_keep_the_requested_download_format(self):
-        self.calibrate.side_effect = None
-        self.calibrate.return_value = CalibratedImage(self.png, {})
+        self.png = transparent_png()
+        post = self._mock_official_image(self.png)
+        self.calibrate.side_effect = lambda raw, *_args: CalibratedImage(raw, {})
         response = self.client.post("/v1/images/generations", json={
             "model": MODEL, "prompt": "A cutout icon", "background": "transparent",
             "complexity": "medium", "output_format": "webp", "output_compression": 75,
         })
         self.assertEqual(response.status_code, 200, response.text)
-        sent = self.upstream.call_args.kwargs["json"]
+        sent = post.call_args.kwargs["json"]
         self.assertEqual((sent["background"], sent["complexity"], sent["output_format"]), ("transparent", "medium", "png"))
         item = response.json()["data"][0]
         asset = self.client.get(urlsplit(item["url"]).path)
@@ -175,6 +358,8 @@ class ImageOutputAPITests(unittest.TestCase):
         self.upstream.assert_not_called()
 
     def test_multipart_markup_is_sent_as_a_separate_png_overlay(self):
+        self._mock_official_image(self.png)
+        form = self.enterContext(mock.patch("services.codex_image_service.CurlMime")).return_value
         self.calibrate.side_effect = None
         self.calibrate.return_value = CalibratedImage(self.png, {})
         layer = BytesIO()
@@ -188,19 +373,19 @@ class ImageOutputAPITests(unittest.TestCase):
             "markup": ("overlay.png", layer.getvalue(), "image/png"),
         })
         self.assertEqual(response.status_code, 200, response.text)
-        sent = self.upstream.call_args.kwargs["json"]
-        self.assertEqual(sent["markup"]["image_url"], "data:image/png;base64," + base64.b64encode(layer.getvalue()).decode())
-        self.assertNotIn("mask", sent)
+        form.addpart.assert_any_call(name="markup", filename="image.png", content_type="image/png", data=layer.getvalue())
+        self.assertNotIn("mask", [call.kwargs["name"] for call in form.addpart.call_args_list])
 
     def test_responses_uses_image_tool_model_and_gif_settings(self):
+        post = self._mock_official_image(self.gif)
         response = self.client.post("/v1/responses", json={
             "model": "gpt-6.2-astra", "input": "Animate a paper boat",
             "tools": [{"type": "image_generation", "model": MODEL, "output_format": "gif", "frame_count": 2}],
         })
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["output"][0]["output_format"], "gif")
-        self.assertEqual(self.upstream.call_args.kwargs["json"]["model"], MODEL)
-        self.assertEqual(self.upstream.call_args.kwargs["json"]["frame_count"], 2)
+        self.assertEqual(post.call_args.kwargs["json"]["model"], MODEL)
+        self.assertEqual(post.call_args.kwargs["json"]["frame_count"], 2)
 
 
 class ImageOutputParsingTests(unittest.TestCase):

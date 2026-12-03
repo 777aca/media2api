@@ -5,7 +5,7 @@ from typing import Any, Iterator
 
 from PIL import Image
 
-from services.image_output import BACKGROUND_MODELS, parse_output_options
+from services.image_output import BACKGROUND_MODELS, parse_output_options, uses_openai_image_api
 from services.protocol.conversation import (
     ConversationRequest,
     ImageGenerationError,
@@ -84,7 +84,7 @@ def handle(body: dict[str, Any]) -> dict[str, Any] | Iterator[dict[str, Any]]:
         raise ImageGenerationError("The image mask is empty.", status_code=400,
                                    error_type="invalid_request_error", code="invalid_mask", param="mask")
     native_mask = None
-    if masks and (output_options.get("background") or output_options.get("complexity")):
+    if masks and uses_openai_image_api(model):
         native_mask = encode_images(masks)[0]
     elif web_model_25 and masks:
         # 单个 mask 只作用于第一张参考图，网页通道通过透明度传递编辑区域。

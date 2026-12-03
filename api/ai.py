@@ -138,7 +138,7 @@ def create_router() -> APIRouter:
     async def list_image_models(authorization: str | None = Header(default=None)):
         require_identity(authorization)
         try:
-            return await run_in_threadpool(openai_v1_models.list_models)
+            return await run_in_threadpool(openai_v1_models.list_models, include_image_options=True)
         except Exception as exc:
             raise HTTPException(status_code=502, detail={"error": "图片目录读取失败，请稍后重试"}) from exc
 

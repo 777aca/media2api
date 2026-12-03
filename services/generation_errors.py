@@ -43,6 +43,8 @@ def classify_image_error(exc: Exception, consecutive: int = 0, *, now: float | N
         return ImageFailure("local_rejection", explicit_rejection=True)
     if code == "no_image_generated":
         return ImageFailure("platform_error")
+    if code == "transparent_background_missing":
+        return ImageFailure("invalid_result")
     # A structured semantic error is more precise than a generic HTTP status.
     if code in {"content_policy_violation", "moderation_blocked", "content_filter", "safety_violation"} or type(exc).__name__ == "ImageContentPolicyError":
         return ImageFailure("content_rejected", explicit_rejection=True)

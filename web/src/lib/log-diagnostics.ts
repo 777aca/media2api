@@ -30,9 +30,9 @@ export function logNumber(value: unknown): number | undefined {
 }
 
 export const kindLabels: Record<string, string> = { chat: "对话", image: "图片", video: "视频", ppt: "PPT", psd: "PSD", search: "搜索", other: "其他" };
-export const logChannelLabels: Record<string, string> = { web: "ChatGPT Web", chatgpt: "ChatGPT Web", chatgpt_web: "ChatGPT Web", codex: "Codex", grok: "Grok Web", grok_web: "Grok Web" };
-export const phaseLabels: Record<string, string> = { preparing: "准备请求", queued: "排队", account_selected: "选择账号", uploading: "上传素材", uploaded: "素材已上传", submitting: "提交生成", submitted: "已提交", streaming: "接收结果", downloading: "下载结果", raw_saved: "保存原图", processing: "处理结果", completed: "完成", failed: "失败", finished: "结束" };
-export const errorLabels: Record<string, string> = { quota_exhausted: "额度不足", rate_limited: "请求限流", authentication: "身份验证失败", auth: "登录失效", timeout: "请求超时", upload_failed: "素材上传失败", model_permission_denied: "无模型权限", no_account: "无可用账号", upstream: "上游错误", upstream_error: "上游错误", content_filter: "内容限制", cancelled: "已取消" };
+export const logChannelLabels: Record<string, string> = { web: "ChatGPT Web", chatgpt: "ChatGPT Web", chatgpt_web: "ChatGPT Web", codex: "Codex", codex_images: "Codex 独立图片", openai_images: "OpenAI 图片 API", grok: "Grok Web", grok_web: "Grok Web" };
+export const phaseLabels: Record<string, string> = { preparing: "准备请求", queued: "排队", account_selected: "选择账号", uploading: "上传素材", uploaded: "素材已上传", submitting: "提交生成", submitted: "已提交", rejected: "请求被拒绝", streaming: "接收结果", downloading: "下载结果", raw_saved: "保存原图", processing: "处理结果", completed: "完成", failed: "失败", finished: "结束" };
+export const errorLabels: Record<string, string> = { quota_exhausted: "额度不足", rate_limited: "请求限流", authentication: "身份验证失败", auth: "登录失效", timeout: "请求超时", upload_failed: "素材上传失败", model_permission_denied: "无模型权限", access_denied: "上游拒绝访问", invalid_result: "上游结果不符合请求", no_account: "无可用账号", upstream: "上游错误", upstream_error: "上游错误", content_filter: "内容限制", cancelled: "已取消" };
 
 export function logKind(detail: Record<string, unknown>): string {
   if (typeof detail.task_type === "string" && Object.hasOwn(kindLabels, detail.task_type)) return detail.task_type;

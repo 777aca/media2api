@@ -16,6 +16,7 @@ from services.generation_context import ExecutionCheckpoint, GenerationContext, 
 from services.generation_errors import GenerationRuntimeError, RetryImage, classify_image_error
 from services.generation_store import GenerationStore, TERMINAL, dump
 from services.generation_recovery import ResultRecovery, recovery_details
+from services.image_output import OPENAI_IMAGE_API_CHANNEL
 
 DEFAULT_QUEUE = {"global_concurrency": 8, "key_concurrency": 4, "max_waiting_images": 200,
                  "queue_timeout_seconds": 600, "task_retention_days": 30}
@@ -164,9 +165,6 @@ class GenerationRuntime:
             raise GenerationRuntimeError("n 必须是 1 至 16 的整数", "invalid_image_count", 400)
         # URLs used only for output rendering must not break idempotency on reconnect.
         channel = request.image_channel()
-        from services.providers.grok_catalog import is_grok
-        if is_grok(request.model):
-            channel = "grok_web"
         if context.client_task_ids:
             if len(context.client_task_ids) != request.n or len(set(context.client_task_ids)) != request.n:
                 raise GenerationRuntimeError("图片任务标识必须唯一且与张数一致", "invalid_image_request", 400)
@@ -181,6 +179,7 @@ class GenerationRuntime:
                 if existing:
                     context.task_id = existing
                     return existing
+                request.validate_image_channel(channel)
                 job_id = uuid.uuid4().hex
                 images, mask = payload.pop("images", None), payload.pop("mask", None)
                 markup = payload.pop("markup", None)
@@ -313,7 +312,7 @@ class GenerationRuntime:
             self._owners = deque(owner for owner in self._owners if by_owner.get(owner) or active_counts[owner])
 
     def _reserve_account(self, row: dict):
-        if not self._requires_account or row["phase"] in {"raw_saved", "output_saved"}:
+        if not self._requires_account or row["channel"] == OPENAI_IMAGE_API_CHANNEL or row["phase"] in {"raw_saved", "output_saved"}:
             return None, ""
         pool = self.account_pool
         if pool is None and row["channel"] == "grok_web":
@@ -451,8 +450,13 @@ class GenerationRuntime:
             if not unfinished:
                 if not emitted:
                     failed = rows[0]
+                    evidence = self.store.rows("SELECT diagnostics FROM tasks WHERE id=?", (failed["id"],))
+                    upstream_status = json.loads(evidence[0]["diagnostics"] or "{}").get("upstream_status") if evidence else None
+                    if upstream_status is None and str(failed["error_code"]).startswith("upstream_"):
+                        upstream_status = failed["http_status"]
+                    error_type = {401: "authentication_error", 403: "permission_error", 429: "rate_limit_error"}.get(upstream_status, "server_error")
                     error = ImageGenerationError(failed["error"] or "生图未完成", code=failed["error_code"] or "image_generation_failed", status_code=failed["http_status"] or 502,
-                                                 conversation_id=failed["conversation_id"] or "", upstream_status=failed["http_status"] if str(failed["error_code"]).startswith("upstream_") else None)
+                                                 conversation_id=failed["conversation_id"] or "", upstream_status=upstream_status, error_type=error_type)
                     error.pool_account_id = failed["account_id"] or ""
                     raise error
                 return
